@@ -154,6 +154,9 @@ pub struct ProxyArgs {
     /// Opt into legacy whole-envelope JSON minification on Chat and Messages (token mode only).
     #[arg(long)]
     pub envelope_minify: bool,
+    /// Experimental lossy tool-schema annotation removal (command line only; requires --cache-mode token).
+    #[arg(long, value_parser = ["compact"])]
+    pub tool_schema: Option<String>,
     /// Restrict optional compressors to these comma-separated IDs.
     #[arg(long, value_delimiter = ',')]
     pub compressors: Vec<String>,
@@ -549,6 +552,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
                 | "claude_service"
                 | "healthcheck"
                 | "mcp_http"
+                | "tool_schema"
                 | "uds"
         ) {
             continue;
@@ -614,6 +618,24 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
                 "invalid proxy option from [proxy] or TOKENFOLD_PROXY_*; see --help",
             )
         })?;
+    if args.tool_schema.is_some() {
+        if args.cache_mode != "token" {
+            return Err(invalid_value(
+                ProxySource::Flag,
+                "--tool-schema requires --cache-mode token",
+            ));
+        }
+        if args.no_compress
+            || args.envelope_minify
+            || sources["fidelity"] != ProxySource::Default
+            || file.policy.role_policy.frozen_prefix_messages != 0
+        {
+            return Err(invalid_value(
+                ProxySource::Flag,
+                "--tool-schema cannot be combined with --no-compress, --envelope-minify, explicit fidelity or a frozen prefix",
+            ));
+        }
+    }
     if claude_service && args.client_usage != "uncompressed" {
         return Err(invalid_value(
             ProxySource::Flag,
@@ -894,6 +916,32 @@ mod tests {
             "--upstream-pool-max-idle-per-host",
         ] {
             assert!(ProxyArgs::try_parse_from(["tokenfold-proxy", limit, "257"]).is_err());
+        }
+    }
+
+    #[test]
+    fn tool_schema_compaction_requires_explicit_opt_in_and_token_mode() {
+        let resolve = |flags: &[&str]| {
+            let mut argv = vec!["tokenfold-proxy".into()];
+            argv.extend(flags.iter().map(OsString::from));
+            resolve_proxy_args(argv)
+        };
+        assert!(resolve(&[]).unwrap().args.tool_schema.is_none());
+        let compact = resolve(&["--tool-schema", "compact", "--cache-mode=token"]).unwrap();
+        assert_eq!(compact.args.tool_schema.as_deref(), Some("compact"));
+        assert!(!compact.sources.contains_key("tool_schema"));
+        assert!(resolve(&["--tool-schema=compact"]).is_err());
+        assert!(resolve(&["--tool-schema=unknown", "--cache-mode=token"]).is_err());
+        for conflict in [
+            "--no-compress",
+            "--envelope-minify",
+            "--fidelity=reversible",
+            "--fidelity=lossless",
+        ] {
+            assert!(matches!(
+                resolve(&["--tool-schema=compact", "--cache-mode=token", conflict]),
+                Err(ProxyArgsError::Cli(_))
+            ));
         }
     }
 

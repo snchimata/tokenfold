@@ -110,6 +110,7 @@ impl Receipt {
         original: usize,
         compressed: usize,
         redacted: bool,
+        fidelity: Fidelity,
         feature_digest: String,
     ) -> Self {
         Self {
@@ -118,7 +119,7 @@ impl Receipt {
             request_id: id,
             surface: Surface::Provider,
             status: Status::Compressed,
-            fidelity: Some(Fidelity::Lossless),
+            fidelity: Some(fidelity),
             original_tokens: original,
             compressed_tokens: compressed,
             saved_tokens: original.saturating_sub(compressed),
@@ -294,8 +295,16 @@ mod tests {
         let unrelated = root.join("keep.txt");
         fs::write(&unrelated, b"untouched").unwrap();
         let path_for = |seq: u32| root.join(format!("{seq:016x}{SUFFIX}"));
-        let observation =
-            |seq: u32| Receipt::observation(format!("{seq:016x}"), 20, 10, false, "ab".repeat(32));
+        let observation = |seq: u32| {
+            Receipt::observation(
+                format!("{seq:016x}"),
+                20,
+                10,
+                false,
+                Fidelity::Lossless,
+                "ab".repeat(32),
+            )
+        };
         let record = |store: &ReceiptStore, seq: u32| store.record(&observation(seq));
         let legacy = concat!(
             r#"{"kind":"tokenfold_proxy_receipt","schema_version":1,"request_id":"0000000000000001","surface":"provider","status":"compressed","fidelity":"lossless","#,

@@ -472,6 +472,7 @@ fn main() {
         retrieval_store: Arc::new(retrieval_store),
         retrieval_activity: Default::default(),
         retrieval_retention,
+        compact_tools: cli.tool_schema.is_some(),
         reversible_forwarding: cli.fidelity == "reversible",
         stable_cache: cli.cache_mode == "stable",
         envelope_minify: cli.envelope_minify,

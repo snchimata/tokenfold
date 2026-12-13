@@ -1517,6 +1517,21 @@ handshake receives a local `426`, the signal compatible Codex clients use to
 retry over HTTP/SSE. This is a client compatibility signal, not an advertisement
 of a supported upgrade. No upgrade is forwarded to the provider.
 
+**Experimental, lossy tool schemas.** For Chat Completions, Responses or
+Anthropic Messages, start the proxy with `--cache-mode token --tool-schema compact`.
+This command-line opt-in removes schema annotations (`title`, `examples`,
+`$comment`) and eligible standard root `$schema` declarations from tool input
+schemas. Examples and dialect selection can affect model behavior. Tool names,
+descriptions, property names, defaults and validation constraints are retained.
+Referenced, signed or cache-protected payloads can skip the rewrite. Do not
+use with signed requests. The flag conflicts with explicit fidelity settings,
+frozen prefixes, whole-envelope minification and disabled compression.
+
+Use `--observe` first to project savings without forwarding the rewrite.
+An applied rewrite adds `tool_schema_compaction` to `X-TokenFold-Applied`;
+when private receipts are enabled the request is labeled `lossy`. Counts
+are estimates, not a guarantee of lower provider billing.
+
 `--cache-mode token` uses the current unit policy without reading or writing
 stable forwarding commitments. For the previous whole-envelope minifier on
 Chat Completions and Messages, use `--cache-mode token --envelope-minify`.

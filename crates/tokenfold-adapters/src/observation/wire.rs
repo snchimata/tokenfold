@@ -72,6 +72,34 @@ pub(super) fn array<'a, T>(
     Some(items)
 }
 
+/// Apply object member deletions to validated JSON. Reserializing the surviving
+/// schema would also rewrite numeric constraints, escapes and formatting.
+pub(super) fn retain_members(
+    input: &str,
+    retained: &serde_json::Value,
+    removed: usize,
+    expired: &dyn Fn() -> bool,
+) -> Option<Vec<u8>> {
+    let mut scan = Scan::new(input, expired);
+    let mut cuts = Vec::new();
+    scan.deletions(retained, &mut cuts)?;
+    scan.finish()?;
+    if cuts.len() != removed {
+        return None;
+    }
+    let mut out = Vec::with_capacity(input.len());
+    let mut copied = 0;
+    for cut in cuts {
+        if expired() {
+            return None;
+        }
+        out.extend_from_slice(input.as_bytes().get(copied..cut.start)?);
+        copied = cut.end;
+    }
+    out.extend_from_slice(input.as_bytes().get(copied..)?);
+    (!expired()).then_some(out)
+}
+
 /// Replace decoded ranges in a validated JSON string without normalizing other escapes.
 pub(super) fn splice_string(
     input: &str,
@@ -110,6 +138,75 @@ impl<'a, 'clock> Scan<'a, 'clock> {
             pos: 0,
             next_poll: 0,
         }
+    }
+
+    fn deletions(
+        &mut self,
+        retained: &serde_json::Value,
+        cuts: &mut Vec<Range<usize>>,
+    ) -> Option<()> {
+        match retained {
+            serde_json::Value::Array(items) => {
+                self.expect(b'[')?;
+                for (i, item) in items.iter().enumerate() {
+                    if i != 0 {
+                        self.expect(b',')?;
+                    }
+                    self.deletions(item, cuts)?;
+                }
+                self.expect(b']')?;
+            }
+            serde_json::Value::Object(map) => {
+                self.expect(b'{')?;
+                let mut kept = 0;
+                loop {
+                    let start = self.pos;
+                    self.space()?;
+                    if self.peek() == Some(b'}') {
+                        break;
+                    }
+                    let (quoted, _) = self.string()?;
+                    let key = tokenfold_core::transforms::json::read_json_checked::<String>(
+                        quoted.as_bytes(),
+                        self.expired,
+                    )
+                    .ok()??;
+                    self.expect(b':')?;
+                    let member = map.get(&key);
+                    if let Some(child) = member {
+                        self.deletions(child, cuts)?;
+                        kept += 1;
+                    } else {
+                        self.value()?;
+                    }
+                    self.space()?;
+                    let end = self.pos;
+                    let more = self.peek() == Some(b',');
+                    if more {
+                        self.next()?;
+                    }
+                    if member.is_none() {
+                        // Before the first survivor remove the following comma; later the preceding one.
+                        cuts.push(if kept == 0 {
+                            start..self.pos
+                        } else {
+                            start - 1..end
+                        });
+                    }
+                    if !more {
+                        break;
+                    }
+                }
+                if kept != map.len() {
+                    return None;
+                }
+                self.expect(b'}')?;
+            }
+            _ => {
+                self.value()?;
+            }
+        }
+        Some(())
     }
 
     fn peek(&self) -> Option<u8> {

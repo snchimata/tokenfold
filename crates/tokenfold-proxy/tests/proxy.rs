@@ -5243,6 +5243,87 @@ fn reversible_forwarding_refusals_publish_neither_markers_nor_originals() {
     }
 }
 
+const COMPACT_SCHEMA: &[&str] = &["--cache-mode", "token", "--tool-schema", "compact"];
+const CHAT_TOOL_SCHEMA: &[u8] = br#"{
+    "model": "gpt-4o", "messages": [{"role":"user","content":"Find a title"}],
+    "tools": [{"type":"function","function":{"name":"lookup","description":"Find titles",
+        "parameters":{"$schema":"https://json-schema.org/draft/2020-12/schema",
+            "type":"object","title":"Search","$comment":"annotation-canary",
+            "properties":{"title":{"type":"string","description":"Book title","examples":["A","B"]}},
+            "required":["title"],"additionalProperties":false}}}]
+}"#;
+
+#[test]
+fn tool_schema_compaction_only_removes_annotations_and_receipts_lossy_fidelity() {
+    let root = unique_temp_path("tool_schema_receipts");
+    std::fs::create_dir(&root).unwrap();
+    let (addr, received) = spawn_echo_upstream();
+    let mut flags = COMPACT_SCHEMA.to_vec();
+    flags.extend(["--receipts-dir", root.to_str().unwrap()]);
+    let proxy = ProxyProcess::start(&format!("http://{addr}"), &flags);
+    let response = ureq::post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .send(CHAT_TOOL_SCHEMA)
+        .unwrap();
+    let headers = response.headers();
+    assert_eq!(headers["x-tokenfold-applied"], "tool_schema_compaction");
+    assert_eq!(
+        headers["x-tokenfold-applied-versions"],
+        "tool_schema_compaction@1.0.0"
+    );
+    let id = headers["x-tokenfold-receipt-id"].to_str().unwrap();
+    let path = root.join(format!("{id}.receipt.json"));
+    assert_eq!(body_text(response), r#"{"echo":true}"#);
+    let mut expected: serde_json::Value = serde_json::from_slice(CHAT_TOOL_SCHEMA).unwrap();
+    expected["tools"][0]["function"]["parameters"] = serde_json::json!({
+        "type":"object","properties":{"title":{"type":"string","description":"Book title"}},
+        "required":["title"],"additionalProperties":false
+    });
+    let forwarded: serde_json::Value = serde_json::from_slice(&received.lock().unwrap()).unwrap();
+    assert_eq!(forwarded, expected);
+    let raw = wait_for_receipt(&path);
+    assert!(!raw.contains("annotation-canary"));
+    let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(receipt["fidelity"], "lossy");
+    assert!(receipt["saved_tokens"].as_u64().unwrap() > 0);
+    drop(proxy);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(root.join(".tokenfold-receipts.lock")).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn tool_schema_compaction_preserves_wire_on_default_observe_bypass_disable_and_deadline() {
+    for mode in ["default", "observe", "bypass", "disable", "deadline"] {
+        let (addr, received) = spawn_echo_upstream();
+        let mut flags = COMPACT_SCHEMA.to_vec();
+        let mut env = Vec::new();
+        match mode {
+            "default" => flags.clear(),
+            "observe" => flags.push("--observe"),
+            "disable" => flags.extend(["--disable", "schema_compaction"]),
+            "deadline" => env.push(("TOKENFOLD_POLICY_DEADLINE_MS", "0")),
+            _ => {}
+        }
+        let proxy = ProxyProcess::start_with_env(&format!("http://{addr}"), &flags, &env);
+        let mut request = ureq::post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json");
+        if mode == "bypass" {
+            request = request.header("X-TokenFold-Bypass", "true");
+        }
+        let response = request.send(CHAT_TOOL_SCHEMA).unwrap();
+        if mode == "deadline" {
+            assert_eq!(response.headers()["x-tokenfold-skip-reason"], "deadline");
+        }
+        assert_eq!(body_text(response), r#"{"echo":true}"#);
+        assert_eq!(
+            received.lock().unwrap().as_slice(),
+            CHAT_TOOL_SCHEMA,
+            "{mode}"
+        );
+    }
+}
+
 #[test]
 fn envelope_minification_requires_token_mode_and_rejects_incompatible_policy() {
     let verify = |args: &[&str], expected| {

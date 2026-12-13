@@ -82,6 +82,8 @@ mod gemini_replay;
 mod provider;
 mod roles;
 mod simulation;
+mod tool_schema;
+pub use tool_schema::compact_tool_schemas;
 
 /// Estimated counts of isolated source spans, before any provider rewrite.
 /// Missing or ambiguous input never yields a partial breakdown.

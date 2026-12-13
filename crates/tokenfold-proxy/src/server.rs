@@ -161,6 +161,7 @@ pub struct ProxyConfig {
     pub retrieval_store: Arc<RetrievalStore>,
     pub retrieval_activity: RetrievalActivity,
     pub retrieval_retention: RetrievalRetention,
+    pub compact_tools: bool,
     pub reversible_forwarding: bool,
     pub stable_cache: bool,
     pub envelope_minify: bool,
@@ -1249,6 +1250,11 @@ fn forwarding_feature_digest(
                 (true, true) => "reversible_observation",
                 (false, true) => "reversible_token_observation",
                 (true, false) => "observation",
+                (false, false)
+                    if config.compact_tools && format != AdapterFormat::GeminiGenerateContent =>
+                {
+                    "token_observation+tool_schema_compaction@1.0.0"
+                }
                 (false, false) => "token_observation",
             },
             Some((
@@ -2151,11 +2157,11 @@ fn handle_passthrough(
                         outcome
                     })
                 });
-                transform_micros = Some(started.elapsed().as_micros() as u64);
                 match outcome {
                     Some(Ok(outcome)) if outcome.disposition.is_compressed() => {
                         observation = Some(ObservationRun {
-                            revision: observation_policy_revision(format),
+                            revision: Some(observation_policy_revision(format)),
+                            compacted_tools: false,
                             min_content_tokens: effective_observation.as_ref().map_or(
                                 config.observations.min_content_tokens,
                                 |(_, threshold)| *threshold,
@@ -2203,6 +2209,61 @@ fn handle_passthrough(
                     Some(Err(_)) => eprintln!("observation error, forwarding baseline"),
                     None => compression_panicked = true,
                 }
+                // Only operate on an admitted, verified provider baseline or a verified unit rewrite.
+                if config.compact_tools
+                    && (observation.is_some() || unit_passthrough == Some("no_eligible_result"))
+                    && block_format == Some(format)
+                    && !observation_redacted
+                    && !config
+                        .disabled_compressors
+                        .iter()
+                        .any(|id| id == "schema_compaction")
+                    && headers
+                        .iter()
+                        .filter(|h| h.field.equiv("Authorization"))
+                        .all(|h| {
+                            h.value
+                                .as_str()
+                                .split_ascii_whitespace()
+                                .next()
+                                .is_some_and(|scheme| {
+                                    scheme.eq_ignore_ascii_case("bearer")
+                                        || scheme.eq_ignore_ascii_case("basic")
+                                })
+                        })
+                    && ![
+                        "signature",
+                        "signature-input",
+                        "content-md5",
+                        "digest",
+                        "content-digest",
+                        "x-amz-content-sha256",
+                    ]
+                    .iter()
+                    .any(|key| header_value(headers, key).is_some())
+                    && !inspection_expired()
+                    && let Some(Some(candidate)) = recover_compression(config, || {
+                        tokenfold_adapters::observation::compact_tool_schemas(
+                            format,
+                            &forward_body,
+                            &inspection_expired,
+                        )
+                    })
+                    && !inspection_expired()
+                {
+                    let run = observation.get_or_insert(ObservationRun {
+                        revision: None,
+                        compacted_tools: true,
+                        min_content_tokens: 0,
+                        original_tokens: estimated_before,
+                        compressed_tokens: 0,
+                    });
+                    run.compacted_tools = true;
+                    run.compressed_tokens = ByteHeuristicEstimator.count_bytes(&candidate);
+                    forward_body = Cow::Owned(candidate);
+                    unit_passthrough = None;
+                }
+                transform_micros = Some(started.elapsed().as_micros() as u64);
             } else if stable_gemini.is_some() {
                 return error_response(409, GEMINI_REPLAY_CONFLICT);
             }
@@ -2654,6 +2715,11 @@ fn handle_passthrough(
                             observed.original_tokens,
                             observed.compressed_tokens,
                             observation_redacted,
+                            if observed.compacted_tools {
+                                Fidelity::Lossy
+                            } else {
+                                Fidelity::Lossless
+                            },
                             feature_digest.clone(),
                         )
                     })
@@ -2736,11 +2802,8 @@ fn handle_passthrough(
             };
             for (name, value) in [
                 ("X-TokenFold-Status", "compressed"),
-                ("X-TokenFold-Applied", "observation"),
-                (
-                    "X-TokenFold-Applied-Versions",
-                    &format!("observation@{}", run.revision),
-                ),
+                ("X-TokenFold-Applied", run.applied()),
+                ("X-TokenFold-Applied-Versions", &run.versions()),
                 (
                     "X-TokenFold-Preset",
                     tokenfold_core::pipeline::mode_label(preset),
@@ -2795,10 +2858,15 @@ fn measurement_spec(
     if let Some(run) = observation {
         // The route does not expose its verified envelope counts here; report only the
         // explicitly labeled whole-body byte heuristic, never the raw bytes as tokens.
-        spec.policy_revision = Some(format!(
-            "observation:{}:min_content_bytes={}",
-            run.revision, run.min_content_tokens
-        ));
+        spec.policy_revision = Some(if run.compacted_tools {
+            run.versions()
+        } else {
+            format!(
+                "observation:{}:min_content_bytes={}",
+                run.revision.unwrap_or_default(),
+                run.min_content_tokens
+            )
+        });
         spec.estimator = Some(ByteHeuristicEstimator.info());
         spec.local_before_tokens = Some(run.original_tokens);
         spec.local_after_tokens = Some(run.compressed_tokens);
@@ -2843,10 +2911,33 @@ fn provider_auth_kind(headers: &[Header]) -> AuthKind {
 /// Separate from [`ObservationPolicy`] on purpose: the policy is the operator's configuration and
 /// is identical for every request, while this is a per-attempt fact.
 struct ObservationRun {
-    revision: &'static str,
+    revision: Option<&'static str>,
+    compacted_tools: bool,
     min_content_tokens: usize,
     original_tokens: usize,
     compressed_tokens: usize,
+}
+
+impl ObservationRun {
+    fn applied(&self) -> &'static str {
+        match (self.revision, self.compacted_tools) {
+            (Some(_), true) => "observation,tool_schema_compaction",
+            (None, true) => "tool_schema_compaction",
+            _ => "observation",
+        }
+    }
+
+    fn versions(&self) -> String {
+        let mut versions = self
+            .revision
+            .map(|r| format!("observation@{r}"))
+            .into_iter()
+            .collect::<Vec<_>>();
+        if self.compacted_tools {
+            versions.push("tool_schema_compaction@1.0.0".into());
+        }
+        versions.join(",")
+    }
 }
 
 /// Writes the one terminal event per attempt as a single JSON line on stderr, beside the access
@@ -4112,6 +4203,7 @@ mod response_tests {
                 retrieval_store: Arc::new(RetrievalStore::memory()),
                 retrieval_activity: RetrievalActivity::default(),
                 retrieval_retention: RetrievalRetention::default(),
+                compact_tools: false,
                 reversible_forwarding: false,
                 stable_cache: observations,
                 envelope_minify: !observations,
