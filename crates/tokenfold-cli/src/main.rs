@@ -103,6 +103,22 @@ struct FidelityArgs {
     preserve_patterns: Vec<String>,
 }
 
+#[derive(clap::Args)]
+struct InstallOptions {
+    /// Update the user Codex home instead of the project.
+    #[arg(long = "global")]
+    global_config: bool,
+    /// Register Tokenfold's local stdio MCP server.
+    #[arg(long, conflicts_with = "output_hook")]
+    mcp: bool,
+    /// Route Codex's built-in OpenAI provider through the local proxy on port 8787.
+    #[arg(long)]
+    route: bool,
+    /// Ask a previously installed Linux service to start on Codex SessionStart.
+    #[arg(long)]
+    hook: bool,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Experimental whole-group context selection with an optional approved local scorer.
@@ -241,6 +257,8 @@ enum Command {
     /// Install a durable agent/host integration.
     #[command(hide = true)]
     Init {
+        #[command(flatten)]
+        options: InstallOptions,
         #[arg(long)]
         agent: String,
         #[arg(long)]
@@ -252,6 +270,9 @@ enum Command {
     /// Remove a durable agent/host integration.
     #[command(hide = true)]
     Uninit {
+        /// Remove the user-level Codex integration.
+        #[arg(long = "global", conflicts_with = "all")]
+        global_config: bool,
         #[arg(long, required_unless_present = "all", conflicts_with = "all")]
         agent: Option<String>,
         /// Remove supported integrations owned by Tokenfold in this project.
@@ -668,11 +689,13 @@ fn main() {
         ),
         Command::Benchmark { fixtures, format } => cmd_benchmark(&global, fixtures, format),
         Command::Init {
+            options,
             agent,
             dry_run,
             output_hook,
-        } => cmd_init(&global, agent, dry_run, output_hook),
+        } => cmd_init(&global, agent, dry_run, output_hook, options),
         Command::Uninit {
+            global_config,
             agent,
             all,
             output_hook,
@@ -681,6 +704,7 @@ fn main() {
             agent.unwrap_or_else(|| "claude-code".into()),
             all,
             output_hook,
+            global_config,
         ),
         Command::Dashboard => cmd_dashboard(&global),
         Command::Doctor { agent, all } => cmd_doctor(&global, agent, all),
@@ -2312,17 +2336,56 @@ fn cmd_init(
     agent: String,
     dry_run: bool,
     output_hook: bool,
+    options: InstallOptions,
 ) -> Result<i32, TokenFoldError> {
     use agent_config::Integration;
-    if !matches!(agent.as_str(), "claude" | "claude-code") {
-        return unsupported_agent(global, &agent, dry_run, false);
-    }
-    let (integration, change) = if output_hook {
-        (Integration::ClaudeOutputHook, ["+ hooks.PostToolUse"])
-    } else {
-        (Integration::Mcp, ["+ mcpServers.tokenfold"])
+    let InstallOptions {
+        global_config,
+        mcp,
+        route,
+        hook,
+    } = options;
+    let mut change = Vec::new();
+    let integration = match agent.as_str() {
+        "codex" if !output_hook => {
+            if route && !global_config {
+                return Err(TokenFoldError::ConfigError(
+                    "Codex ignores project provider overrides; use launch codex or explicitly select --global --route".into()
+                ));
+            }
+            let mcp = mcp || !(route || hook);
+            if mcp {
+                change.push("+ mcp_servers.tokenfold");
+            }
+            if route {
+                change.push("+ openai_base_url = http://127.0.0.1:8787/v1");
+            }
+            if hook {
+                change.push("+ hooks.SessionStart");
+            }
+            Integration::Codex { mcp, route, hook }
+        }
+        "claude" | "claude-code" if !(global_config || route || hook) => {
+            if output_hook {
+                change.push("+ hooks.PostToolUse");
+                Integration::ClaudeOutputHook
+            } else {
+                change.push("+ mcpServers.tokenfold");
+                Integration::Mcp
+            }
+        }
+        "codex" | "claude" | "claude-code" => {
+            return Err(TokenFoldError::ConfigError(
+                "unsupported integration options for this agent".into(),
+            ));
+        }
+        _ => return unsupported_agent(global, &agent, dry_run, false),
     };
-    let path = integration.path(&std::env::current_dir()?);
+    let path = if global_config {
+        agent_config::codex_global()?
+    } else {
+        integration.path(&std::env::current_dir()?)
+    };
     let changed = agent_config::install(&path, integration, dry_run)?;
     let message = if dry_run {
         format!("would configure tokenfold in {}", path.display())
@@ -2337,7 +2400,9 @@ fn cmd_init(
     } else {
         println!("{message}");
         if dry_run && changed {
-            println!("{}", change[0]);
+            for item in change {
+                println!("{item}");
+            }
         }
     }
     Ok(0)
@@ -2348,39 +2413,64 @@ fn cmd_uninit(
     agent: String,
     all: bool,
     output_hook: bool,
+    global_config: bool,
 ) -> Result<i32, TokenFoldError> {
     use agent_config::Integration;
-    if !matches!(agent.as_str(), "claude" | "claude-code") {
+    if agent != "codex" && global_config || agent == "codex" && output_hook {
+        return Err(TokenFoldError::ConfigError(
+            "unsupported integration options for this agent".into(),
+        ));
+    }
+    if !matches!(agent.as_str(), "claude" | "claude-code" | "codex") {
         return unsupported_agent(global, &agent, false, true);
     }
     let project = std::env::current_dir()?;
     let hook = Integration::ClaudeOutputHook;
     let hook_path = hook.path(&project);
-    let removed_extra_hook =
-        all && agent_config::owns_hook(&hook_path)? && agent_config::uninstall(&hook_path, hook)?;
-    let integration = if output_hook { hook } else { Integration::Mcp };
-    let path = integration.path(&project);
-    let removed = agent_config::uninstall(&path, integration)?;
-    let reported_path = if removed_extra_hook && !removed {
-        &hook_path
+    let codex = Integration::CODEX;
+    let integration = if agent == "codex" {
+        codex
+    } else if output_hook {
+        hook
     } else {
-        &path
+        Integration::Mcp
     };
-    let message = if removed && removed_extra_hook {
+    let path = if global_config {
+        agent_config::codex_global()?
+    } else {
+        integration.path(&project)
+    };
+    let mut removed_paths = Vec::new();
+    if all {
+        for (extra, extra_path) in [(hook, hook_path), (codex, codex.path(&project))] {
+            if agent_config::owns(&extra_path, extra)?
+                && agent_config::uninstall(&extra_path, extra)?
+            {
+                removed_paths.push(extra_path);
+            }
+        }
+    }
+    if agent_config::uninstall(&path, integration)? {
+        removed_paths.push(path.clone());
+    }
+    let removed = !removed_paths.is_empty();
+    let reported_path = removed_paths.last().unwrap_or(&path);
+    let message = if removed {
         format!(
-            "removed tokenfold from {} and {}",
-            path.display(),
-            hook_path.display()
+            "removed tokenfold from {}",
+            removed_paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" and ")
         )
-    } else if removed || removed_extra_hook {
-        format!("removed tokenfold from {}", reported_path.display())
     } else {
         format!("tokenfold was not configured in {}", path.display())
     };
     if global.json {
         println!(
             "{}",
-            serde_json::json!({ "agent": agent, "supported": true, "removed": removed || removed_extra_hook, "path": reported_path, "message": message })
+            serde_json::json!({ "agent": agent, "supported": true, "removed": removed, "path": reported_path, "message": message })
         );
     } else {
         println!("{message}");
@@ -2397,7 +2487,7 @@ fn unsupported_agent(
     let message = if uninit {
         format!("agent '{agent}' is not a supported host; nothing to remove")
     } else {
-        format!("agent '{agent}' is not a supported host; supported: claude-code")
+        format!("agent '{agent}' is not a supported host; supported: claude-code, codex")
     };
     if global.json {
         println!(

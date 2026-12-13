@@ -1,3 +1,4 @@
+mod codex;
 mod jsonc;
 
 use std::fs::{self, File, OpenOptions};
@@ -16,18 +17,47 @@ const MAX_FILE: u64 = 4 * 1024 * 1024;
 pub(super) enum Integration {
     Mcp,
     ClaudeOutputHook,
+    Codex { mcp: bool, route: bool, hook: bool },
 }
 
 impl Integration {
     pub(super) fn path(self, project: &Path) -> PathBuf {
         match self {
+            Self::Codex { .. } => project.join(".codex").join("config.toml"),
             Self::Mcp => project.join(".mcp.json"),
             Self::ClaudeOutputHook => project.join(".claude").join("settings.local.json"),
         }
     }
 
-    fn hook(self) -> bool {
-        self == Self::ClaudeOutputHook
+    pub(super) const CODEX: Self = Self::Codex {
+        mcp: false,
+        route: false,
+        hook: false,
+    };
+
+    fn whole_file(self) -> bool {
+        self != Self::Mcp
+    }
+
+    fn settings(self, current: Option<&[u8]>) -> Result<Vec<u8>, TokenFoldError> {
+        let executable = std::env::current_exe()?;
+        let bytes = if let Self::Codex { mcp, route, hook } = self {
+            codex::insert(current.unwrap_or_default(), &executable, mcp, route, hook)?
+        } else {
+            let command = executable
+                .to_str()
+                .filter(|command| executable.is_absolute() && !command.contains("${"))
+                .ok_or_else(|| {
+                    config_error("Claude hook requires a plain absolute executable path")
+                })?;
+            jsonc::insert_hook(current.unwrap_or(b"{}"), command)?
+        };
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(config_error(
+                "installed agent settings would exceed the size limit",
+            ));
+        }
+        Ok(bytes)
     }
 }
 
@@ -78,14 +108,15 @@ impl State {
         let project = path
             .parent()
             .and_then(|parent| {
-                if integration.hook() {
+                if integration.whole_file() {
                     parent.parent()
                 } else {
                     Some(parent)
                 }
             })
             .ok_or_else(|| config_error("agent config requires a project directory"))?;
-        let canonical = integration.path(&fs::canonicalize(project)?);
+        let canonical =
+            fs::canonicalize(project)?.join(path.strip_prefix(project).expect("ancestor"));
         let key = hex_sha256(canonical.as_os_str().as_encoded_bytes());
         let dir = root.join("agent-config").join(key);
         let mut staging_name = path
@@ -180,7 +211,7 @@ pub(super) fn doctor_status() -> serde_json::Value {
             "owned": matches!(status, "managed" | "drift"),
             "drift": status == "drift",
         });
-        if !integration.hook() {
+        if !integration.whole_file() {
             result["configured"] = configured.into();
         }
         result
@@ -197,7 +228,7 @@ fn installation_status(
     configured: &mut bool,
 ) -> Result<&'static str, TokenFoldError> {
     // MCP ownership is entry-scoped; unrelated project edits survive uninstall.
-    let exact = if integration.hook() {
+    let exact = if integration.whole_file() {
         false
     } else {
         let bytes = read(path)?;
@@ -214,8 +245,8 @@ fn installation_status(
     {
         return Err(config_error("invalid installation hash"));
     }
-    let intact = if integration.hook() {
-        check_hook_paths(path, &state.stage)?;
+    let intact = if integration.whole_file() {
+        check_settings_paths(path, &state.stage)?;
         read(path)?.is_some_and(|bytes| hex_sha256(&bytes) == manifest.installed)
     } else {
         exact
@@ -229,8 +260,24 @@ fn installation_status(
     )
 }
 
-pub(super) fn owns_hook(path: &Path) -> Result<bool, TokenFoldError> {
-    let state = State::for_path(path, Integration::ClaudeOutputHook)?;
+pub(super) fn codex_global() -> Result<PathBuf, TokenFoldError> {
+    let home = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".codex")))
+        .filter(|dir| dir.is_absolute() && dir.file_name().is_some())
+        .ok_or_else(|| config_error("Codex requires an absolute home directory"))?;
+    Ok(home.join("config.toml"))
+}
+
+pub(super) fn codex_ownership(path: &Path) -> &'static str {
+    let kind = Integration::CODEX;
+    State::for_path(path, kind)
+        .and_then(|state| installation_status(path, kind, &state, &mut false))
+        .unwrap_or("unavailable")
+}
+
+pub(super) fn owns(path: &Path, integration: Integration) -> Result<bool, TokenFoldError> {
+    let state = State::for_path(path, integration)?;
     state.check_directory(true)?;
     Ok(state.read_manifest()?.is_some())
 }
@@ -241,8 +288,8 @@ pub(super) fn install(
     dry_run: bool,
 ) -> Result<bool, TokenFoldError> {
     let state = State::for_path(path, integration)?;
-    if integration.hook() {
-        check_hook_paths(path, &state.stage)?;
+    if integration.whole_file() {
+        check_settings_paths(path, &state.stage)?;
     }
     let _lock = if dry_run {
         // The preview is a read-only snapshot, not a guarantee that a later install can lock or write.
@@ -252,20 +299,28 @@ pub(super) fn install(
     } else {
         Some(state.lock()?)
     };
-    if integration.hook() && !dry_run {
-        check_hook_paths(path, &state.stage)?;
+    if integration.whole_file() && !dry_run {
+        check_settings_paths(path, &state.stage)?;
     }
     let current = read(path)?;
     let journal = state.read_manifest()?;
-    let candidate = if integration.hook() {
+    let candidate = if integration.whole_file() {
         if let Some(manifest) = journal.as_ref() {
             if current
                 .as_deref()
                 .is_some_and(|bytes| hex_sha256(bytes) == manifest.installed)
             {
-                if !manifest.original.matches(read(&state.backup)?.as_deref()) {
+                let backup = read(&state.backup)?;
+                if !manifest.original.matches(backup.as_deref()) {
                     return Err(config_error(
-                        "Claude hook backup does not match the original",
+                        "agent settings backup does not match the original",
+                    ));
+                }
+                if matches!(integration, Integration::Codex { .. })
+                    && hex_sha256(&integration.settings(backup.as_deref())?) != manifest.installed
+                {
+                    return Err(config_error(
+                        "Codex options changed; uninit before reinstalling",
                     ));
                 }
                 if !dry_run {
@@ -275,22 +330,11 @@ pub(super) fn install(
             }
             if !manifest.original.matches(current.as_deref()) {
                 return Err(config_error(
-                    "owned Claude hook settings changed; no settings changed",
+                    "owned agent settings changed; no settings changed",
                 ));
             }
         }
-        let executable = std::env::current_exe()?;
-        let command = executable
-            .to_str()
-            .filter(|command| executable.is_absolute() && !command.contains("${"))
-            .ok_or_else(|| config_error("Claude hook requires a plain absolute executable path"))?;
-        let bytes = jsonc::insert_hook(current.as_deref().unwrap_or(b"{}"), command)?;
-        if bytes.len() as u64 > MAX_FILE {
-            return Err(config_error(
-                "installed Claude hook settings would exceed the size limit",
-            ));
-        }
-        Some(bytes)
+        Some(integration.settings(current.as_deref())?)
     } else {
         candidate(current.as_deref())?
     };
@@ -377,7 +421,7 @@ pub(super) fn install(
             Some(path),
         )?;
     }
-    if integration.hook() && !check_hook_paths(path, &state.stage)? {
+    if integration.whole_file() && !check_settings_paths(path, &state.stage)? {
         let parent = path.parent().expect("hook settings have a parent");
         #[cfg(unix)]
         let created = {
@@ -391,7 +435,7 @@ pub(super) fn install(
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
             Err(error) => return Err(error.into()),
         }
-        check_hook_paths(path, &state.stage)?;
+        check_settings_paths(path, &state.stage)?;
     }
     publish(path, &state.stage, current.as_deref(), &installed, None)?;
     Ok(true)
@@ -399,16 +443,16 @@ pub(super) fn install(
 
 pub(super) fn uninstall(path: &Path, integration: Integration) -> Result<bool, TokenFoldError> {
     let state = State::for_path(path, integration)?;
-    if integration.hook() {
-        check_hook_paths(path, &state.stage)?;
+    if integration.whole_file() {
+        check_settings_paths(path, &state.stage)?;
     }
     let _lock = state.lock()?;
-    if integration.hook() {
-        check_hook_paths(path, &state.stage)?;
+    if integration.whole_file() {
+        check_settings_paths(path, &state.stage)?;
     }
     let current = read(path)?;
     let Some(manifest) = state.read_manifest()? else {
-        if integration.hook() {
+        if integration.whole_file() {
             return Ok(false);
         }
         if current
@@ -423,7 +467,7 @@ pub(super) fn uninstall(path: &Path, integration: Integration) -> Result<bool, T
         }
         return Ok(false);
     };
-    if integration.hook() {
+    if integration.whole_file() {
         regular(&state.backup.with_extension("stage"))?;
     }
     let backup = read(&state.backup)?;
@@ -437,9 +481,9 @@ pub(super) fn uninstall(path: &Path, integration: Integration) -> Result<bool, T
     let installed = current
         .as_deref()
         .is_some_and(|bytes| hex_sha256(bytes) == manifest.installed);
-    if integration.hook() && !installed {
+    if integration.whole_file() && !installed {
         return Err(config_error(
-            "owned Claude hook settings changed; keeping recovery files",
+            "owned agent settings changed; keeping recovery files",
         ));
     }
     let Some(bytes) = current.as_deref() else {
@@ -515,7 +559,7 @@ fn regular(path: &Path) -> Result<bool, TokenFoldError> {
     }
 }
 
-fn check_hook_paths(path: &Path, stage: &Path) -> Result<bool, TokenFoldError> {
+fn check_settings_paths(path: &Path, stage: &Path) -> Result<bool, TokenFoldError> {
     fn check(path: &Path, directory: bool) -> Result<bool, TokenFoldError> {
         match fs::symlink_metadata(path) {
             Ok(metadata) => {
@@ -538,7 +582,7 @@ fn check_hook_paths(path: &Path, stage: &Path) -> Result<bool, TokenFoldError> {
                     Ok(true)
                 } else {
                     Err(config_error(
-                        "Claude hook settings require regular files and an ordinary .claude directory",
+                        "agent settings require regular files and an ordinary parent directory",
                     ))
                 }
             }

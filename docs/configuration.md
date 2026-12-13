@@ -129,7 +129,46 @@ Claude Code project configuration (`.mcp.json`), also installed by
 
 This project-scoped shape follows the [Claude Code MCP configuration](https://code.claude.com/docs/en/mcp).
 
-Codex user configuration (`~/.codex/config.toml`), or run
+### Durable Codex configuration
+
+Run in a trusted project with the native CLI installed in its permanent
+location. Preview first. This does not grant Codex project or hook trust.
+
+```sh
+tokenfold init --agent codex --mcp --dry-run
+tokenfold init --agent codex --mcp
+tokenfold doctor --agent codex --json
+tokenfold uninit --agent codex
+```
+
+By default the target is `.codex/config.toml`. Add `--global` to both
+install and undo for the user's `CODEX_HOME/config.toml` (normally
+`~/.codex/config.toml`). Use an absolute path for `CODEX_HOME`. Select
+one or more options together; with none specified only MCP is installed.
+
+- `--mcp` registers the absolute executable with `mcp serve` over stdio.
+- `--global --route` is user-wide. Codex strips provider settings from
+  project files even in trusted projects, so project routing is refused.
+  The global option selects the built-in OpenAI provider and sets `openai_base_url`
+  to `http://127.0.0.1:8787/v1`. This does not start or authenticate a proxy.
+  Only use it on a private host where you control that listener and its
+  upstream. Another process on that port could receive credentials and
+  prompts. Remove routing before stopping the proxy. Prefer `tokenfold launch
+  codex` for a temporary route.
+- `--hook` (Linux only) adds a SessionStart command for the existing
+  [user service](service.md). Install it first with the sibling
+  `tokenfold-proxy` and `$HOME/.config/tokenfold/tokenfold.toml`. The hook
+  requests startup, not readiness, and does not install or replace a service.
+
+These options share one fenced block. The original bytes and ownership
+journal live in the private Tokenfold data directory. Conflicting keys or
+edited settings prevent replacement. Undo the entire installation before
+changing options. If the file drifted, preserve your edits separately and
+restore the installed version before undoing. Project `uninit --all` does
+not remove a separate user installation. The doctor JSON field
+`agent.installation` reports each scope, not whether Codex trusted the file.
+
+For manual user configuration instead, edit `~/.codex/config.toml` or run
 `codex mcp add tokenfold -- tokenfold mcp serve`:
 
 ```toml

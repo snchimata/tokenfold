@@ -158,16 +158,19 @@ stdio MCP server exposing `tokenfold_compress`, `tokenfold_inspect`,
 status, diffs, build output, and test logs before they consume agent context.
 For clients that support custom headers, the proxy also offers
 [opt-in Streamable HTTP on loopback](docs/configuration.md#mcp-over-loopback-http).
-`tokenfold init` currently supports Claude Code; Codex uses manual MCP
-registration:
+Use `tokenfold init` for Claude Code or Codex in a trusted project.
+[Codex installation options](docs/configuration.md#durable-codex-configuration)
+also support a user-level registration and an explicit local proxy route:
 
 ```bash
 tokenfold init --agent claude-code
 tokenfold doctor --agent claude-code
 tokenfold uninit --agent claude-code
 
-# Or connect manually in Codex:
-codex mcp add tokenfold -- tokenfold mcp serve
+# Or register in the current Codex project:
+tokenfold init --agent codex --mcp --dry-run
+tokenfold init --agent codex --mcp
+tokenfold uninit --agent codex
 ```
 
 `tokenfold init --agent claude-code` adds a project-scoped `.mcp.json` entry without reformatting
@@ -185,7 +188,8 @@ directory without reporting their upstream destinations; an empty list is inconc
 
 Use `tokenfold doctor --all --json` for both launch targets, or
 `tokenfold doctor --agent codex` for just Codex. This checks the current
-project's Claude MCP and output-hook ownership, and looks for Codex
+project’s Claude MCP and output-hook ownership, reports project and user Codex
+installation ownership in JSON, and looks for Codex
 `tokenfold` provider leftovers separately from a manual MCP registration.
 It never repairs agent files. `sessions.stale` counts valid run records
 whose owner lock was available, not confirmed dead processes. Unverified

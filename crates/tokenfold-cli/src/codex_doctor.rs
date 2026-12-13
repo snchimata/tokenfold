@@ -19,10 +19,35 @@ pub(super) fn doctor_status() -> Value {
             .find(|path| path.is_absolute())
             .map(|path| path.join(".codex"))
     });
+    let global = root
+        .as_ref()
+        .filter(|path| path.is_absolute())
+        .map_or("unavailable", |dir| {
+            crate::agent_config::codex_ownership(&dir.join("config.toml"))
+        });
     let config = root
         .filter(|path| path.is_absolute())
         .and_then(|path| read_config(&path).ok());
     let mut result = describe(config.as_ref());
+    let project = env::current_dir().ok().map(|dir| dir.join(".codex"));
+    let local = project.as_ref().map_or("unavailable", |dir| {
+        crate::agent_config::codex_ownership(&dir.join("config.toml"))
+    });
+    result["installation"] = json!({"global":global,"project":local});
+    result["owned"] = [global, local]
+        .iter()
+        .any(|s| matches!(*s, "managed" | "drift"))
+        .into();
+    if [global, local].contains(&"drift") {
+        result["drift"] = true.into();
+    }
+    if matches!(local, "managed" | "drift") {
+        let project_config = project.and_then(|dir| read_config(&dir).ok());
+        let local_settings = describe(project_config.as_ref());
+        if local_settings["configured"] == true {
+            result["configured"] = true.into();
+        }
+    }
     result["home_override"] = overridden.into();
     result
 }
@@ -108,7 +133,12 @@ fn describe(config: Option<&toml::Table>) -> Value {
         .get("mcp_servers")
         .and_then(|v| v.get("tokenfold"))
         .is_some_and(|v| {
-            v.get("command").and_then(toml::Value::as_str) == Some("tokenfold")
+            v.get("command")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|command| {
+                    command == "tokenfold"
+                        || env::current_exe().is_ok_and(|exe| exe == Path::new(command))
+                })
                 && v.get("enabled")
                     .is_none_or(|enabled| enabled.as_bool() == Some(true))
                 && matches!(v.get("args").and_then(toml::Value::as_array).map(Vec::as_slice),
