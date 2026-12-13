@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import platform
@@ -107,6 +108,13 @@ def rehearsal(artifact, target, previous=None):
         if previous:
             old_cli = stage_previous(install, ".exe" if os_name == "Windows" else "", version, previous)
             check_version(old_cli, previous[0][1:], root, env)
+            original = json.dumps([{"path": f"sample/line-{i}", "event": "received", "number": i}
+                                   for i in range(100)], separators=(",", ":")).encode()
+            store = ["--retrieval-store", str(root / "store"), "--retrieval-namespace"]
+            subprocess.run([old_cli, "compress", "--format", "json", "--prune", "--keep-ratio", "0.3",
+                            *store, "example"], input=original, cwd=root, env=env,
+                           capture_output=True, timeout=30, check=True)
+            reference = hashlib.sha256(original).hexdigest()
             state = Path(env["TOKENFOLD_DATA_DIR"]) / "upgrade-canary"
             state.parent.mkdir(exist_ok=True)
             state.write_bytes(b"private installation rehearsal state\n")
@@ -145,6 +153,13 @@ def rehearsal(artifact, target, previous=None):
                     or any(file_state(path) != original for path, original in prior.items())):
                 raise ValueError("upgrade changed the prior release or private state")
             check_version(old_cli, previous[0][1:], root, env)
+            for executable, namespace in ((cli, "foreign"), (cli, "example"), (old_cli, "example")):
+                recovered = subprocess.run([executable, "retrieve", reference, *store, namespace],
+                                           cwd=root, env=env, capture_output=True, timeout=15)
+                expected = (8, b"") if namespace == "foreign" else (0, original)
+                if (recovered.returncode, recovered.stdout) != expected:
+                    raise ValueError(f"{executable.parent.name}: prior retrieval failed for {namespace}")
+            print(f"{target}: verified namespace isolation and exact retrieval after upgrade and rollback")
             print(f"{target}: {previous[0]} CLI and private state preserved on bad checksum, upgrade and reinstall")
     print(f"{target}: installed and executed both {tag} binaries; byte-identical reinstall ({digest})")
     print("Download/attestation commands were stubbed; this is not a registry or provenance qualification.")

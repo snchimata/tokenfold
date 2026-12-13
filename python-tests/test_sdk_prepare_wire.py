@@ -60,6 +60,17 @@ def test_responses_fold_preserves_prefix_and_restores_each_output(kind, folded):
             assert {u["path"]: u["sha256_after"] for u in units} == changed
 
 
+def test_restore_published_0_6_2_sdk_fold():
+    from hashlib import sha256
+
+    fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/sdk-fit/core.json"
+    legacy = json.loads(fixture.read_bytes())
+    payload = legacy["proposal_payload"]
+    # Published Python and Node 0.6.2 produced these same bytes.
+    assert sha256(payload.encode()).hexdigest() == "db5646dd91d290a11085e3502d174fcd9b8549b61bfa12f31f59dbb2e91b5463"
+    assert tokenfold.restore(payload) == legacy["original_payload"]
+
+
 def test_public_root_uses_the_staged_sdk():
     for name in ("prepare", "prepare_request", "restore", "retrieve_tool", "stats", "wrap", "Tokenfold"):
         assert callable(getattr(tokenfold, name)), name

@@ -59,7 +59,10 @@ python scripts/smoke-native-install.py artifact TARGET --previous STABLE_TAG PRI
 
 Run it with the current same-run artifacts and an older stable tag. It checks
 that a bad archive checksum, upgrade, and reinstall all preserve the old CLI
-and private test state. The prior executable runs only in the rehearsal.
+and private test state. The older CLI also stores a synthetic JSON payload.
+The new CLI must refuse a different namespace without returning data, then
+restore the exact bytes in the original namespace. The older CLI must still
+read those bytes after the upgrade. This rehearsal uses a temporary store.
 
 Downloads and attestation are still stubbed. This does not qualify registry
 installation, real release provenance, or upgrades of a tagged candidate.

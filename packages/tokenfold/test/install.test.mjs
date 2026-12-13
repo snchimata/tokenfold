@@ -103,6 +103,7 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
     writeFileSync(join(install,'tokenfold.toml'),'[compression]\nformat = "text"\n');
     const runtimeURL=pathToFileURL(join(facade,'test/runtime-fixture.mjs')).href;
     const [gemini]=JSON.parse(readFileSync(join(root,'tests/fixtures/sdk-prepare/gemini.json'),'utf8'));
+    const legacy=JSON.parse(readFileSync(join(root,'tests/fixtures/sdk-fit/core.json'),'utf8'));
     writeFileSync(script,`
       import assert from 'node:assert/strict';
       import {existsSync} from 'node:fs';
@@ -116,6 +117,7 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
       assert.equal(await restore(result.output),result.output);
       assert.equal(parseReport(JSON.stringify(result.receipt)).schema_version,'2.2');
       assert.equal(stats().calls,1);
+      assert.equal(await restore(${JSON.stringify(legacy.proposal_payload)}),${JSON.stringify(legacy.original_payload)},'0.6.2 SDK fold');
       const gemini=await prepareRequestJson(${JSON.stringify(gemini.call.request)}, {protocol:'gemini_generate'});
       assert.equal(gemini.output,${JSON.stringify(gemini.expected.output)});
       const configured=Tokenfold.fromConfig('tokenfold.toml');
