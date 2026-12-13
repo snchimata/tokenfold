@@ -86,23 +86,32 @@ if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
     export TOKENFOLD_PROXY_TOKEN="$token" TOKENFOLD_PROXY_UPSTREAM=https://example.invalid
     TOKENFOLD_IMAGE=$(docker image inspect --format '{{.Id}}' "$image")
     export TOKENFOLD_IMAGE
-    service() { "$context/tokenfold" service "$1" --runtime docker "${@:2}"; }
-    service install
-    test "$(docker inspect --format '{{.State.Status}}' tokenfold-proxy)" = created
-    service ensure --installed-only
-    service status --json
-    service restart
+    service() { "$context/tokenfold" service "$1" --runtime "$runtime" "${@:2}"; }
+    state() { service status --json | python3 -c 'import sys,json; print(json.load(sys.stdin)["state"])'; }
     base=http://127.0.0.1:8787
-    for _ in {1..30}; do
-        if [[ $(status) == 401 ]]; then break; fi
-        sleep 1
+    for runtime in docker podman; do
+        if [[ $runtime == podman ]]; then
+            docker save "$image" | podman --remote=false load
+            id=${TOKENFOLD_IMAGE#sha256:}
+            test "$(podman --remote=false image inspect --format '{{.Id}}' "$id")" = "$id"
+        fi
+        test "$(state)" = not-installed
+        service install
+        case "$(state)" in created|configured) ;; *) exit 1 ;; esac
+        service ensure --installed-only
+        test "$(state)" = running
+        service restart
+        for _ in {1..30}; do
+            if [[ $(status) == 401 ]]; then break; fi
+            sleep 1
+        done
+        check_auth
+        service stop
+        case "$(state)" in stopped|exited) ;; *) exit 1 ;; esac
+        service uninstall
+        test "$(state)" = not-installed
+        "$runtime" volume inspect tokenfold-data >/dev/null
     done
-    check_auth
-    service stop
-    test "$(docker inspect --format '{{.State.Running}}' tokenfold-proxy)" = false
-    service uninstall
-    test "$(service status --json | python3 -c 'import sys,json; print(json.load(sys.stdin)["state"])')" = not-installed
-    docker volume inspect tokenfold-data >/dev/null
 fi
 
 echo 'Image smoke passed; no live-provider TLS or OCI provenance was tested.'

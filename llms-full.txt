@@ -3940,8 +3940,10 @@ output from its data volume. It removes its own test project and volume.
 This checks Docker Compose, not Podman compatibility or a registry download.
 
 On disposable GitHub-hosted runners the same rehearsal also exercises
-the CLI service lifecycle against this image, including host authentication
-after restart and volume retention after uninstall.
+the CLI service lifecycle with Docker and native Linux Podman. It loads
+the local Docker archive into Podman and checks the image ID before reuse.
+Both engines must pass host authentication after restart and retain their
+data volume after uninstall. This does not exercise Podman Compose.
 
 ## Manage a local container service
 

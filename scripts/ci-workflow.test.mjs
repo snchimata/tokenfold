@@ -545,7 +545,8 @@ test("manual release rehearsal validates native container images without pushing
   assert.match(smoke, /aarch64-unknown-linux-musl/);
   assert.match(smoke, /name: tokenfold-\$\{\{ matrix\.target \}\}/);
   assert.match(smoke, /prepare-container-context\.py/);
-  assert.match(smoke, /smoke-container\.sh/);
+  assert.ok(smoke.includes('test "${{ runner.environment }}" = github-hosted'));
+  assert.ok(smoke.includes('RUNNER_ENVIRONMENT=github-hosted bash scripts/smoke-container.sh'));
   assert.doesNotMatch(smoke, /cargo build|docker push|attestations: write|id-token: write|contents: write/);
   const prepare = readFileSync(new URL("./prepare-container-context.py", import.meta.url), "utf8");
   assert.match(prepare, /release\.read_sha256_sidecar/);
@@ -557,8 +558,11 @@ test("manual release rehearsal validates native container images without pushing
   assert.ok(runner.includes('"${output[@]}" "$context"'));
   assert.ok(runner.includes('python3 scripts/smoke_compose.py "$image"'));
   assert.match(runner, /--healthcheck/);
-  assert.ok(runner.includes('"$context/tokenfold" service "$1" --runtime docker'));
-  assert.match(runner, /RUNNER_ENVIRONMENT.*github-hosted[\s\S]*service install[\s\S]*service ensure --installed-only[\s\S]*service restart[\s\S]*check_auth[\s\S]*service stop[\s\S]*service uninstall[\s\S]*docker volume inspect tokenfold-data/);
+  assert.ok(runner.includes('"$context/tokenfold" service "$1" --runtime "$runtime"'));
+  assert.ok(runner.includes('for runtime in docker podman; do'));
+  assert.ok(runner.includes('docker save "$image" | podman --remote=false load'));
+  assert.ok(runner.includes('test "$(podman --remote=false image inspect --format \'{{.Id}}\' "$id")" = "$id"'));
+  assert.match(runner, /RUNNER_ENVIRONMENT.*github-hosted[\s\S]*service install[\s\S]*service ensure --installed-only[\s\S]*service restart[\s\S]*check_auth[\s\S]*service stop[\s\S]*service uninstall[\s\S]*"\$runtime" volume inspect tokenfold-data/);
   assert.match(runner, /X-TokenFold-Proxy-Token/);
   assert.match(runner, /python3 scripts\/smoke_container_https\.py "\$image"/);
   assert.match(runner, /program_headers=\$\(readelf -l "\$context\/\$binary"\)/);

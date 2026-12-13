@@ -281,7 +281,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3 scripts/prepare-container-context.py artifact "$TARGET" "$RUNNER_TEMP/image-context"
           version=$(python3 -c 'import tomllib; print(tomllib.loads(open("Cargo.toml", encoding="utf-8").read())["workspace"]["package"]["version"])')
-          bash scripts/smoke-container.sh "$RUNNER_TEMP/image-context" "$ARCH" "$version" "$MACHINE"
+          test "${{ runner.environment }}" = github-hosted
+          RUNNER_ENVIRONMENT=github-hosted bash scripts/smoke-container.sh "$RUNNER_TEMP/image-context" "$ARCH" "$version" "$MACHINE"
 
   publish-github-release:
     name: publish-github-release
