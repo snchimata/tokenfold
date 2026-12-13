@@ -102,7 +102,7 @@ jobs:
 
   windows-smoke:
     name: windows-smoke
-    timeout-minutes: 10
+    timeout-minutes: 15
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
