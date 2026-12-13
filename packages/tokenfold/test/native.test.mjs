@@ -4,7 +4,19 @@ import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import * as tf from '../dist/_legacy.js';
 import { native } from '../dist/native.js';
-import { runtimeFixture, waitFor, context } from './runtime-fixture.mjs';
+import { runtimeFixture, waitFor, context, assertWorkerReaped, windowsBirth } from './runtime-fixture.mjs';
+
+test('cleanup rejects a live worker but distinguishes a recycled Windows PID', t => {
+  if (process.platform === 'win32' && !process.env.TOKENFOLD_TEST_PYTHON) {
+    return t.skip('requires the Python worker fixture');
+  }
+  const birth = process.platform === 'win32' ? windowsBirth(process.pid) : '0';
+  assert.throws(() => assertWorkerReaped(`${process.pid}:${birth}`), /must be reaped/);
+  if (process.platform === 'win32') {
+    assertWorkerReaped(`${process.pid}:${BigInt(birth) - 1n}`);
+    assert.throws(() => assertWorkerReaped(`${process.pid}:0`));
+  }
+});
 
 test('started native Core work cancels through its token while event loop remains responsive', async () => {
   const n = native(), client = new n.NativeClient(undefined,32,5000), cancel = new n.NativeCancellation();
