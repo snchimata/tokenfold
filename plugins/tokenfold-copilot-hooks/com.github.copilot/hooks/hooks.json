@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "type": "command",
+        "bash": "/usr/local/bin/tokenfold service ensure --quiet --installed-only --proxy /usr/local/bin/tokenfold-proxy --config \"$HOME/.config/tokenfold/tokenfold.toml\" </dev/null",
+        "timeoutSec": 15
+      }
+    ]
+  }
+}

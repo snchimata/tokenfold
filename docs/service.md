@@ -115,3 +115,26 @@ Skip the marketplace step if already registered. The hook calls
 Missing, disabled or mismatched units are refused, not installed or enabled.
 Quiet mode suppresses successful human output only; explicit JSON and
 errors remain visible. The manual savings plugin does not include this hook.
+
+## Optional GitHub Copilot CLI startup plugin (Linux only)
+
+Use this **instead of** the Claude hook for a standalone service. It does
+not set a provider or route Copilot traffic. It can start a manually stopped
+unit at session start. Disable the plugin first to keep the service stopped.
+
+From a trusted checkout with trusted binaries and configuration, run:
+
+```sh
+/usr/local/bin/tokenfold service install \
+  --proxy /usr/local/bin/tokenfold-proxy \
+  --config "$HOME/.config/tokenfold/tokenfold.toml"
+copilot plugin marketplace add "$PWD"
+copilot plugin install tokenfold-copilot-hooks@tokenfold-copilot-local
+```
+
+Copilot CLI 1.0.110 loads local marketplace files directly. Keep this
+checkout trusted and review changes before starting another session.
+The hook runs `service ensure --quiet --installed-only` with the paths above.
+It refuses to replace a Claude-profile unit or install a missing one.
+Marketplace enablement and the command were tested separately, not dispatch
+from an authenticated Copilot session.

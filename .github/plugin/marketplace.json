@@ -1,0 +1,11 @@
+{
+  "name": "tokenfold-copilot-local",
+  "owner": { "name": "Tokenfold" },
+  "plugins": [
+    {
+      "name": "tokenfold-copilot-hooks",
+      "source": "./plugins/tokenfold-copilot-hooks",
+      "description": "Start an already enabled standalone Tokenfold user service on Linux."
+    }
+  ]
+}
