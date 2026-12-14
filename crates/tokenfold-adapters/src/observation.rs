@@ -908,6 +908,17 @@ fn candidate_count(
     bytes: &[u8],
 ) -> Option<usize> {
     if policy.deadline_ms.is_none() {
+        // Both pinned BPEs can merge a single whitespace run quadratically.
+        // Decline the count rather than split a token or trim the original wire.
+        const MAX_GAP: usize = 8192;
+        if bytes.len() > MAX_GAP
+            && bytes
+                .chunk_by(|a, b| a.is_ascii_whitespace() == b.is_ascii_whitespace())
+                .any(|run| run.len() > MAX_GAP && run[0].is_ascii_whitespace())
+            && estimator.info().backend == "tiktoken"
+        {
+            return None;
+        }
         return Some(estimator.count_bytes(bytes));
     }
     let mut expired = || deadline_elapsed(policy, start);
@@ -5918,6 +5929,32 @@ mod tests {
             &compression_policy(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn untimed_padded_envelope_keeps_baseline_without_session_commit() {
+        let content =
+            serde_json::to_string_pretty(&vec![json!({"id":123,"state":"ready"}); 24]).unwrap();
+        let mut body = chat_with_results(vec![content]);
+        body["model"] = json!("gpt-4o-2024-08-06");
+        let mut wire = serde_json::to_vec(&body).unwrap();
+        wire.extend_from_slice(" \n".repeat(4097).as_bytes());
+        let ledger = SessionLedger::new(Duration::from_secs(300), 8);
+        let report = compress_observations_with_receipts(
+            AdapterFormat::OpenAiChat,
+            &wire,
+            &enabled(),
+            &compression_policy(),
+            Some((&ledger, Some("padded-envelope"))),
+        )
+        .unwrap();
+        assert!(matches!(
+            report.outcome.disposition,
+            Disposition::KeptBaseline { .. }
+        ));
+        assert_eq!(report.outcome.bytes, wire);
+        assert_eq!(report.reverted_units, 1);
+        assert!(ledger.is_empty());
     }
 
     #[test]

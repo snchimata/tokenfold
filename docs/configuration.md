@@ -1811,7 +1811,12 @@ The independently bounded context advisory can still inspect Anthropic
 Messages. The proxy returns the
 upstream response with `X-TokenFold-Skip-Reason: oversized`, unless another
 passthrough reason applies. A body exactly at the cap is still eligible for
-compression. Set the cap to `0` to skip inspection of all nonempty forwarding
+compression. Eligibility does not guarantee a rewrite. For example, when
+checking provider tool results without a deadline, Tokenfold declines a BPE
+count containing more than 8,192 consecutive ASCII whitespace bytes. It keeps
+the verified baseline rather than trimming the input or guessing token savings.
+
+Set the cap to `0` to skip inspection of all nonempty forwarding
 bodies. The cap does not change local `/v1/compress` or retrieval.
 
 Configure it with the flag, `TOKENFOLD_PROXY_MAX_COMPRESS_BYTES`, or
