@@ -399,6 +399,9 @@ jobs:
           printf '%s\n' '' 'C10: seed 42, 21 warm samples; exact output and counts, p95 latency, and peak live allocation including input (not RSS).' \
             'This shared-runner candidate sample does not qualify RC or GA.' >> "$GITHUB_STEP_SUMMARY"
           cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c10 42
+      - name: C1 detector p95 on seven 1 MB layouts (40 warm samples each)
+        if: ${{ !cancelled() && (steps.deadline_probe.outcome == 'success' || steps.deadline_probe.outcome == 'failure') }}
+        run: cargo bench --locked -j 1 -p tokenfold-core --bench detector_bench
 
   sdk-artifacts:
     uses: ./.github/workflows/sdk-artifacts.yml

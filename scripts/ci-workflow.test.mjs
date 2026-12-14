@@ -342,7 +342,8 @@ test("Core latency diagnostics run only the selected bench profiles on labeled s
     ["--locked -j 1 -p tokenfold-core --bench compression_bench -- --deadline-probe",
      "--locked -j 1 -p tokenfold-core --bench compression_bench -- --c13-preview",
     "--locked -j 1 -p tokenfold-core --bench compression_bench -- --c13-durable 5",
-     "--locked -j 1 -p tokenfold-core --bench compression_bench -- --c10 42"],
+     "--locked -j 1 -p tokenfold-core --bench compression_bench -- --c10 42",
+     "--locked -j 1 -p tokenfold-core --bench detector_bench"],
   );
   assert.match(diagnostics, /id: deadline_probe/);
   assert.match(diagnostics, /!cancelled\(\) && \(steps.deadline_probe.outcome == 'success' \|\| steps.deadline_probe.outcome == 'failure'\)/);
