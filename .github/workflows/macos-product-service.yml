@@ -1,0 +1,42 @@
+name: macOS product service
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-product-service:
+    name: macOS product service (${{ matrix.os }})
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'product-service-qualification')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Require a disposable GitHub-hosted runner
+        run: test "${{ runner.environment }}" = github-hosted
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build shipped service commands and proxy
+        run: |
+          git rev-parse HEAD 'HEAD^{tree}'
+          cargo build --locked --release -p tokenfold-cli -p tokenfold-proxy --bin tokenfold --bin tokenfold-proxy
+      - name: Verify LaunchAgent install, restart, crash recovery and removal
+        timeout-minutes: 3
+        env:
+          TOKENFOLD_MACOS_PRODUCT_TEST: '1'
+        run: |
+          RUNNER_ENVIRONMENT="${{ runner.environment }}" python3 -I tests/spikes/macos_service_lifecycle.py

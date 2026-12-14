@@ -118,6 +118,26 @@ jobs:
       - name: Exercise opt-in HTML, image, document and worksheet preparation
         run: *content-tests
 
+  windows-product-service:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'product-service-qualification')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/windows-product-service.yml
+
+  macos-product-service:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'product-service-qualification')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/macos-product-service.yml
+
   windows-service-qualification:
     if: >-
       github.event_name == 'pull_request' &&

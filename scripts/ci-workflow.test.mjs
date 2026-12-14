@@ -121,6 +121,21 @@ test("offline release smoke runs unprivileged before artifact upload and docs ca
   assert.match(job("lint"), /\.devcontainer\/check\.py --pins-only/);
 });
 
+test("product service checks are restricted to labeled same-repo drafts", () => {
+  for (const os of ["windows", "macos"]) {
+    const id = os + "-product-service";
+    const caller = job(id);
+    const callee = readFileSync(new URL("../.github/workflows/" + id + ".yml", import.meta.url), "utf8");
+    assert.ok(caller.includes("uses: ./.github/workflows/" + id + ".yml"));
+    for (const scope of [caller, callee]) {
+      assert.match(scope, /github\.event_name == 'pull_request' &&\s+github\.event\.pull_request\.draft &&\s+github\.event\.pull_request\.head\.repo\.full_name == github\.repository &&\s+contains\(github\.event\.pull_request\.labels\.\*\.name, 'product-service-qualification'\)/);
+      assert.match(scope, /permissions:\s+contents: read/);
+      assert.doesNotMatch(scope, /secrets:|: write|self-hosted/);
+    }
+    assert.match(callee, /persist-credentials: false/);
+  }
+});
+
 test("Linux service probe uses a separate manager and a namespace-local TLS origin", () => {
   const qualification = job("named-client-loopback");
   const probe = readFileSync(new URL("../tests/spikes/systemd_loopback.sh", import.meta.url), "utf8");
