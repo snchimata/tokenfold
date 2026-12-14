@@ -479,7 +479,8 @@ class Reporting(Contracts):
         # Fabricated evidence and permissive bounds exercise the gate, not model quality.
         for blocker in ("not_held_out", "diagnostic_only", "inadequate_sample", "duplicate_task_inputs", "no_applied_treatment",
                         "unknown_exposure", "missing_or_mismatched_operation_reference",
-                        "unfinished_operations", "missing_category_operations", "incomplete_cost_evidence"):
+                        "unfinished_operations", "missing_category_operations", "incomplete_cost_evidence",
+                        "missing_method_review_evidence", "empty_method_review_evidence"):
             with self.subTest(blocker=blocker):
                 m, ep, ev = save_case(self.root, [(True, True)] * 8)
                 if blocker != "not_held_out":
@@ -511,16 +512,21 @@ class Reporting(Contracts):
                     del ev[-2:]  # The last episode has no recorded model operation.
                 elif blocker == "incomplete_cost_evidence":
                     ev[-1]["cost"] = ev[-2]["cost"].copy()
+                evidence = b"" if blocker == "empty_method_review_evidence" else b"synthetic method review evidence"
+                if blocker != "missing_method_review_evidence":
+                    (self.root / "method.txt").write_bytes(evidence)
+                    m["bindings"]["artifacts"][digest(evidence)] = "method.txt"
                 review = encode({"schema_version": "1.0", "kind": "contextdoctor.method_review",
                                  "analysis_hash": cd.canonical_digest({k: v for k, v in a.items() if k != "review_hash"}),
                                  "method": a["method"], "independent": True, "approved": True,
-                                 "reviewer": "synthetic-test-reviewer", "evidence_hash": H})
+                                 "reviewer": "synthetic-test-reviewer", "evidence_hash": digest(evidence)})
                 (self.root / "review.json").write_bytes(review)
                 a["review_hash"] = digest(review)
                 m["bindings"]["artifacts"][a["review_hash"]] = "review.json"
                 rebind(self.root, m, ep, ev)
                 report = self.report()
-                self.assertIn(blocker, report["claim_blockers"])
+                expected = "missing_method_review_evidence" if not evidence else blocker
+                self.assertIn(expected, report["claim_blockers"])
                 if blocker == "duplicate_task_inputs":
                     self.assertIsNone(report["quality_bounds"])
                 else:
@@ -528,6 +534,11 @@ class Reporting(Contracts):
                     self.assertNotIn("quality_uncertainty_crosses_boundary", report["claim_blockers"])
                 self.assertFalse(report["economics_gate"])
                 self.assertEqual(report["quality_gate"], blocker == "incomplete_cost_evidence")
+                if blocker == "incomplete_cost_evidence":
+                    self.assertIn(digest(evidence), report["input_hashes"]["artifacts"])
+                    (self.root / "method.txt").write_bytes(b"changed")
+                    with self.assertRaisesRegex(ValueError, "artifact digest mismatch"):
+                        self.report()
 
 
 class GoldenFixtures(unittest.TestCase):

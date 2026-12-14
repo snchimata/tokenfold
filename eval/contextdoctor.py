@@ -759,8 +759,9 @@ def _build_report(experiment):
         fields(review, "schema_version kind analysis_hash method independent approved reviewer evidence_hash", "method review")
         header(review, "method_review")
         hash_value(review["evidence_hash"], "review evidence")
-        if review["evidence_hash"] in m["bindings"]["artifacts"]:
-            experiment["artifact_reader"](review["evidence_hash"])
+        evidence = review["evidence_hash"]
+        if evidence not in m["bindings"]["artifacts"] or not experiment["artifact_reader"](evidence):
+            blockers.add("missing_method_review_evidence")
         string(review["reviewer"], "reviewer")
         require(type(review["independent"]) is bool and type(review["approved"]) is bool, "invalid review flags")
         reviewed = (review["independent"] and review["approved"] and review["method"] == a["method"] and

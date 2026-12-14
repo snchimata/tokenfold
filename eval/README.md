@@ -433,7 +433,10 @@ universal threshold or inferred sample-size justification.
 
 A `contextdoctor.method_review` artifact contains `schema_version`, `kind`,
 `analysis_hash`, `method`, `independent`, `approved`, `reviewer`, `evidence_hash`.
-Its analysis hash excludes only `review_hash`. A declaration/hashing mechanism
+Its analysis hash excludes only `review_hash`. Bind `evidence_hash` to a nonempty
+supporting artifact in `bindings.artifacts`. Missing or empty evidence blocks
+both claim gates (`missing_method_review_evidence`) even when the diagnostic
+bounds pass. A digest mismatch invalidates the input. A declaration/hashing mechanism
 cannot authenticate the reviewer, task independence, representative sampling or
 true independence. Obtain those reviews outside the tool before interpreting a
 claim gate. Passing it is not Select qualification or a release waiver.
