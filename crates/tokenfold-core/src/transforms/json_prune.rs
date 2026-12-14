@@ -816,39 +816,30 @@ struct Candidate {
 /// considering for dropping — see the auto-keep partition in `prune`); indices not in `eligible`
 /// never appear in the returned order.
 fn diversity_walk_order(candidates: &[Candidate], eligible: &[usize]) -> Vec<usize> {
-    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for &idx in eligible {
-        let c = &candidates[idx];
-        groups.entry(c.fingerprint.clone()).or_default().push(idx);
+        groups
+            .entry(&candidates[idx].fingerprint)
+            .or_default()
+            .push(idx);
     }
+    let rank = |&a: &usize, &b: &usize| candidates[b].rank.cmp(&candidates[a].rank);
     for members in groups.values_mut() {
-        members.sort_by(|&a, &b| candidates[b].rank.cmp(&candidates[a].rank));
+        members.sort_by(rank);
     }
-    let mut group_order: Vec<String> = groups.keys().cloned().collect();
-    group_order.sort_by(|a, b| {
-        let ra = &candidates[groups[a][0]].rank;
-        let rb = &candidates[groups[b][0]].rank;
-        rb.cmp(ra)
-    });
-
-    let mut cursors: BTreeMap<String, usize> =
-        group_order.iter().map(|k| (k.clone(), 0usize)).collect();
+    let mut active: Vec<_> = groups.into_values().collect();
+    if active.len() == 1 {
+        return active.pop().unwrap();
+    }
+    active.sort_by(|a, b| rank(&a[0], &b[0]));
+    // Each round visits only live groups. The iterators are their own cursors.
+    let mut active: Vec<_> = active.into_iter().map(Vec::into_iter).collect();
     let mut order = Vec::with_capacity(eligible.len());
-    // Round-robin merge across groups (each already non-empty and internally rank-sorted),
-    // ordered by group priority. `active` is pruned of drained groups after every round instead
-    // of being rescanned in full each time — without this, a document with many small/singleton
-    // fingerprint groups plus one large one costs O(rounds * groups) to walk (every drained
-    // singleton group gets needlessly re-visited on every remaining round), which is ~O(n^2) for
-    // that shape.
-    let mut active: Vec<String> = group_order;
     while !active.is_empty() {
-        for key in &active {
-            let members = &groups[key];
-            let cursor = cursors.get_mut(key).expect("seeded above");
-            order.push(members[*cursor]);
-            *cursor += 1;
-        }
-        active.retain(|key| cursors[key] < groups[key].len());
+        active.retain_mut(|members| {
+            order.push(members.next().expect("nonempty group"));
+            members.len() != 0
+        });
     }
     order
 }
@@ -1131,13 +1122,13 @@ struct FieldStats {
 /// Object items contribute their numeric fields by key; bare-number items contribute under
 /// [`SELF_FIELD`]. Uses a full sort for the exact median — `slice::select_nth_unstable` would be
 /// the O(n) alternative; sort is simpler and plenty fast at realistic array sizes.
-fn numeric_field_stats(items: &[Value]) -> BTreeMap<String, FieldStats> {
-    let mut values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+fn numeric_field_stats(items: &[Value]) -> BTreeMap<&str, FieldStats> {
+    let mut values: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
     for item in items {
         match item {
             Value::Number(n) => {
                 if let Some(f) = n.as_f64() {
-                    values.entry(SELF_FIELD.to_string()).or_default().push(f);
+                    values.entry(SELF_FIELD).or_default().push(f);
                 }
             }
             Value::Object(map) => {
@@ -1145,7 +1136,7 @@ fn numeric_field_stats(items: &[Value]) -> BTreeMap<String, FieldStats> {
                     if let Value::Number(n) = v
                         && let Some(f) = n.as_f64()
                     {
-                        values.entry(k.clone()).or_default().push(f);
+                        values.entry(k.as_str()).or_default().push(f);
                     }
                 }
             }
@@ -1190,7 +1181,7 @@ fn modified_z_score(value: f64, stats: &FieldStats) -> f64 {
     }
 }
 
-fn numeric_outlier_score(item: &Value, stats: &BTreeMap<String, FieldStats>) -> f64 {
+fn numeric_outlier_score(item: &Value, stats: &BTreeMap<&str, FieldStats>) -> f64 {
     match item {
         Value::Number(n) => n
             .as_f64()
@@ -1201,7 +1192,7 @@ fn numeric_outlier_score(item: &Value, stats: &BTreeMap<String, FieldStats>) -> 
             .filter_map(|(k, v)| {
                 let Value::Number(n) = v else { return None };
                 let f = n.as_f64()?;
-                let s = stats.get(k)?;
+                let s = stats.get(k.as_str())?;
                 Some(modified_z_score(f, s))
             })
             .fold(0.0, f64::max),
@@ -2256,6 +2247,34 @@ mod tests {
                 assert_eq!(retained, [expected], "remove={remove}");
             }
         }
+    }
+
+    #[test]
+    fn diversity_walk_preserves_priority_and_ties_as_groups_drain() {
+        let candidates = [("b", 1.), ("a", 1.), ("b", 1.), ("b", 2.), ("c", 2.)]
+            .into_iter()
+            .enumerate()
+            .map(|(item_idx, (key, query_score))| Candidate {
+                array_idx: 0,
+                item_idx,
+                bytes: vec![],
+                hash: None,
+                marker_bytes: vec![],
+                rank: RankKey {
+                    query_score,
+                    change_point: false,
+                    outlier_score: 0.,
+                    edge_bonus: false,
+                },
+                fingerprint: key.into(),
+            })
+            .collect::<Vec<_>>();
+        assert!(diversity_walk_order(&candidates, &[]).is_empty());
+        assert_eq!(diversity_walk_order(&candidates, &[0, 2, 3]), [3, 0, 2]);
+        assert_eq!(
+            diversity_walk_order(&candidates, &[0, 1, 2, 3, 4]),
+            [3, 4, 1, 0, 2]
+        );
     }
 
     #[test]
