@@ -1,5 +1,6 @@
 """Exercise Strands dispatch and model delegation without configuring a provider."""
 
+import asyncio
 import json
 
 import pytest
@@ -154,3 +155,46 @@ def test_model_refuses_sensitive_historical_result_before_dispatch():
     with pytest.raises(ValueError, match="Sensitive tool result refused"):
         TokenfoldModel(inner).stream(history)
     assert not hasattr(inner, "request")
+
+
+@pytest.mark.parametrize("name", ["retrieve", "tokenfold_retrieve", "mcp__tokenfold__tokenfold_retrieve"])
+def test_model_never_recompresses_retrieved_history(name):
+    inner = RecordingModel()
+    receipts = []
+    model = TokenfoldModel(inner, on_receipt=receipts.append)
+    history = [
+        {"role": "assistant", "content": [{"toolUse": dict(CALL, name=name)}]},
+        {"role": "user", "content": [{"toolResult": RESULT}]},
+    ]
+    model.stream(history)
+    assert inner.request[0] is history and not receipts
+    history.append({"role": "user", "content": [{"text": "continue"}]})
+    model.stream(history)
+    assert inner.request[0] is history and not receipts
+
+
+def test_count_and_requested_summary_use_the_same_outbound_history_without_receipts():
+    class ContextModel(RecordingModel):
+        async def count_tokens(self, messages, **kwargs):
+            self.request = messages, kwargs
+            return 123
+
+        async def summarize(self, messages, **kwargs):
+            self.request = messages, kwargs
+            return self.handle
+
+    inner = ContextModel()
+    receipts = []
+    model = TokenfoldModel(inner, on_receipt=receipts.append)
+    history = [
+        {"role": "assistant", "content": [{"toolUse": CALL}]},
+        {"role": "user", "content": [{"toolResult": RESULT}]},
+    ]
+    model.stream(history)
+    prepared = inner.request[0]
+    assert prepared != history
+    assert asyncio.run(model.count_tokens(messages=history, system_prompt="count")) == 123
+    assert inner.request == (prepared, {"system_prompt": "count"})
+    assert asyncio.run(model.summarize(history, instructions="short")) is inner.handle
+    assert inner.request == (prepared, {"instructions": "short"})
+    assert len(receipts) == 1 and history[-1]["content"][0]["toolResult"] is RESULT

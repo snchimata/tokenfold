@@ -5307,7 +5307,7 @@ mod tests {
                 .unwrap();
         let header = "Chunk ID: 834f0f\nWall time: 0.0123 seconds\nProcess exited with code 0\nOriginal token count: 1234\nOutput:\n";
         let request = json!({"model":"fixture","previous_response_id":"resp_fixture","input":[
-            {"type":"function_call","name":"exec_command","call_id":"call_one","arguments":"{}"},
+            {"type":"function_call","name":"exec_command","call_id":"call_one","arguments":r#"{"cmd":"cargo metadata"}"#},
             {"type":"function_call_output","call_id":"call_one","output":format!("{header}{pretty}\r\n")}
         ]});
         let run = |value: &Value| {
@@ -5352,6 +5352,18 @@ mod tests {
         ] {
             let mut blocked = request.clone();
             blocked["input"][1]["output"] = json!(format!("{header}{body}"));
+            assert_eq!(run(&blocked), blocked.to_string().as_bytes());
+        }
+        for (field, value) in [
+            ("status", json!("in_progress")),
+            ("status", json!("incomplete")),
+            ("arguments", Value::Null),
+            ("arguments", json!("{}")),
+            ("arguments", json!(r#"{"cmd":" "}"#)),
+            ("arguments", json!(r#"{"cmd":"one","cmd":"two"}"#)),
+        ] {
+            let mut blocked = request.clone();
+            blocked["input"][0][field] = value;
             assert_eq!(run(&blocked), blocked.to_string().as_bytes());
         }
         let mut blocked = request.clone();

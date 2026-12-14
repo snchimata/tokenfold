@@ -217,6 +217,12 @@ pub(super) fn responses_units<'a>(
                 call["type"] == "function_call"
                     && call["namespace"].is_null()
                     && tool == Some("exec_command")
+                    && call.get("status").is_none_or(|status| status == "completed")
+                    && arguments.as_str().is_some_and(|args| {
+                        matches!(parse_unambiguous_json_checked(args.as_bytes(), expired),
+                            Ok(Some(Value::Object(fields)))
+                            if fields.get("cmd").and_then(Value::as_str).is_some_and(|cmd| !cmd.trim().is_empty()))
+                    })
             });
             let units = response_item_units(
                 item,

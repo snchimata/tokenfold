@@ -47,13 +47,13 @@ class TokenfoldModel(Model):
         self.model = model
         self.on_receipt = on_receipt
 
-    def _prepare_messages(self, messages):
+    def _prepare_messages(self, messages, *, report=True):
         if not isinstance(messages, list) or len(messages) < 2:
             return messages
         prepared = messages
         for index in range(1, len(messages)):
             # Reapply the same transformation to history without reporting new tool events.
-            callback = self.on_receipt if index == len(messages) - 1 else None
+            callback = self.on_receipt if report and index == len(messages) - 1 else None
             message = self._prepare_pair(messages[index - 1], messages[index], callback)
             if message is not messages[index]:
                 if prepared is messages:
@@ -116,8 +116,8 @@ class TokenfoldModel(Model):
     def model_info(self):
         return self.model.model_info
 
-    async def count_tokens(self, *args, **kwargs):
-        return await self.model.count_tokens(*args, **kwargs)
+    async def count_tokens(self, messages, *args, **kwargs):
+        return await self.model.count_tokens(self._prepare_messages(messages, report=False), *args, **kwargs)
 
-    async def summarize(self, *args, **kwargs):
-        return await self.model.summarize(*args, **kwargs)
+    async def summarize(self, messages, *args, **kwargs):
+        return await self.model.summarize(self._prepare_messages(messages, report=False), *args, **kwargs)

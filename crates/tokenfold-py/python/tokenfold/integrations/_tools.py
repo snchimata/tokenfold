@@ -6,7 +6,10 @@ from dataclasses import replace
 from .._sdk import InputError, prepare
 
 _PARTS = re.compile(r'"(?:[^"\\]|\\.)*"|[ \t\r\n]+')
-_PROTECTED = {"read", "edit", "write", "multiedit", "notebookedit"}
+_PROTECTED = {
+    "read", "edit", "write", "multiedit", "notebookedit",
+    "retrieve", "tokenfold_retrieve", "mcp__tokenfold__tokenfold_retrieve",
+}
 
 
 def _compact(text):

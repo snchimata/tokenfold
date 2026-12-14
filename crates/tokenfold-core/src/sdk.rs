@@ -1551,7 +1551,10 @@ fn plan_provider_call_with_diagnostics(
 
 #[doc(hidden)]
 pub fn stamp_provider_digest(report: &mut CompressionReport, protocol: &str) {
-    let revision = if matches!(protocol, "openai_chat" | "gemini_generate") {
+    let revision = if matches!(
+        protocol,
+        "openai_chat" | "openai_responses" | "gemini_generate"
+    ) {
         "sdk-provider-feature-policy:2"
     } else {
         "sdk-provider-feature-policy:1"
@@ -1635,10 +1638,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn provider_policy_digest_tracks_the_chat_revision_without_changing_other_routes() {
+    fn provider_policy_digest_tracks_each_route_revision() {
         for (protocol, version) in [
             ("openai_chat", "sdk-provider-feature-policy:2"),
-            ("openai_responses", "sdk-provider-feature-policy:1"),
+            ("openai_responses", "sdk-provider-feature-policy:2"),
+            ("gemini_generate", "sdk-provider-feature-policy:2"),
             ("anthropic_messages", "sdk-provider-feature-policy:1"),
         ] {
             let mut receipt = baseline_receipt(

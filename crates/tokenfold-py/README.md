@@ -64,7 +64,10 @@ For Strands, choose the hook to compact new results after execution, or the
 model wrapper to keep stored history intact. The wrapper prepares eligible
 adjacent call/result pairs again on later outbound requests so prior results
 stay compact. Only the final result message can emit receipts; replaying
-earlier pairs does not count them again.
+earlier pairs does not count them again. Token counting and explicitly
+requested summaries use the same prepared history without emitting extra
+receipts. Tokenfold does not initiate summaries. Retrieval results remain
+unchanged so the model can see the original content.
 
 ## Optional LangChain integration
 
