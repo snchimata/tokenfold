@@ -190,6 +190,7 @@ test("Task Scheduler evidence requires a labeled same-repository draft on hosted
   assert.match(fixture, /powershell\.exe -NoProfile -NonInteractive -File tests\/spikes\/windows_service_fixture\.ps1 -Proxy target\/release\/tokenfold-proxy\.exe -Supervisor target\/release\/examples\/tokenfold-supervisor\.exe/);
   const probe = readFileSync(new URL("../tests/spikes/windows_service_fixture.ps1", import.meta.url), "utf8");
   assert.match(probe, /\$action\.Path = \$supervisorExe[\s\S]*\$action\.Arguments = \[string\]\$port/);
+  assert.match(probe, /\$request\.KeepAlive = \$false\s+try \{\s+\$response = \$request\.GetResponse\(\)[\s\S]*?\.ReadToEnd\(\)\s+\} finally \{ \$response\.Dispose\(\) \}\s+\}\s+catch \[Net\.WebException\]/);
   assert.match(probe, /\$next\.ParentId -ne \$first\.ParentId -or \$next\.ParentStart -ne \$first\.ParentStart/);
   assert.doesNotMatch(probe, /RestartCount|RestartInterval|\.Repetition|\.Run\(/);
   assert.doesNotMatch(fixture, /-Verb RunAs|continue-on-error:|secrets\.|: write|upload-artifact|ExecutionPolicy/i);

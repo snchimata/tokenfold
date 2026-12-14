@@ -71,7 +71,14 @@ function Wait-Proxy([Diagnostics.Stopwatch]$Clock, [int]$Limit, [string]$Phase) 
         $request.AllowAutoRedirect = $false
         $request.Timeout = 1000
         $request.ReadWriteTimeout = 1000
-        try { $response = $request.GetResponse() }
+        # A health connection must not survive the deliberate proxy kill.
+        $request.KeepAlive = $false
+        try {
+            $response = $request.GetResponse()
+            try {
+                $body = [IO.StreamReader]::new($response.GetResponseStream()).ReadToEnd()
+            } finally { $response.Dispose() }
+        }
         catch [Net.WebException] {
             $lastStatus = $_.Exception.Status
             if ($null -ne $_.Exception.Response) {
@@ -80,9 +87,7 @@ function Wait-Proxy([Diagnostics.Stopwatch]$Clock, [int]$Limit, [string]$Phase) 
             }
             continue
         }
-        try {
-            $health = [IO.StreamReader]::new($response.GetResponseStream()).ReadToEnd() | ConvertFrom-Json
-        } finally { $response.Dispose() }
+        $health = $body | ConvertFrom-Json
         $process = Get-Process -Id $health.pid
         $null = $process.Handle  # Retain the verified process, not just a reusable PID.
         $child = Get-OwnedProcess $process.Id
