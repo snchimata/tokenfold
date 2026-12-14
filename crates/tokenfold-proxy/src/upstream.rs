@@ -184,6 +184,7 @@ fn with_timeout<'a>(
         timeout,
         current_time: details.current_time.clone(),
         run_connector: details.run_connector.clone(),
+        register_shutdown: details.register_shutdown.clone(),
     }
 }
 
@@ -202,10 +203,8 @@ impl ConnectBudget {
         {
             let remaining = end.saturating_duration_since(now);
             if remaining <= *timeout.after {
-                timeout = NextTimeout {
-                    after: time::Duration::Exact(remaining),
-                    reason: self.next.reason,
-                };
+                timeout.after = time::Duration::Exact(remaining);
+                timeout.reason = self.next.reason;
             }
         }
         reject_expired(timeout)?;

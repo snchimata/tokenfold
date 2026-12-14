@@ -30,7 +30,8 @@ subtle = "2.6"
 # Existing application-level headers and response readers are independent of the inbound server.
 tiny_http = "0.12"
 tokio = { version = "1", features = ["io-util", "net", "rt", "macros", "sync", "time"] }
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+# 3.5.1 fixes implicit HTTP/1.0 close; stay on the ring-backed rustls line.
+ureq = { version = "~3.5.2", default-features = false, features = ["rustls"] }
 # The proxy merges these root sources for ureq instead of replacing them with a custom bundle.
 rustls = { version = "0.23", default-features = false }
 rustls-native-certs = "0.8"

@@ -544,7 +544,7 @@ fn outbound_proxy_explicit_connect_is_only_for_provider_traffic() {
         };
         let connect = head(&mut tunnel);
         assert!(connect.starts_with("CONNECT 127.0.0.1:9 HTTP/1.1\r\n"));
-        assert!(connect.contains("Proxy-Authorization: basic Zml4dHVyZTpzZWNyZXQ=\r\n"));
+        assert!(connect.contains("Proxy-Authorization: Basic Zml4dHVyZTpzZWNyZXQ=\r\n"));
         tunnel
             .get_mut()
             .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -3381,6 +3381,44 @@ fn registers_the_actual_bound_proxy_and_client_usage_under_the_explicit_data_roo
     std::fs::remove_file(lock).unwrap();
     std::fs::remove_dir(registry).unwrap();
     std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn http10_content_length_does_not_allow_reuse_before_fin() {
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = ProxyProcess::start(
+        &format!("http://{}", upstream.local_addr().unwrap()),
+        &["--workers", "1", "--no-env-proxy"],
+    );
+    let fixture = thread::spawn(move || {
+        let mut connections = Vec::new();
+        for expected in ["first", "second"] {
+            let (mut stream, _) = upstream.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (_, _, body) =
+                small_framed_response(&mut BufReader::new(&stream), "HTTP/1.0 origin");
+            assert_eq!(body, expected.as_bytes());
+            stream
+                .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+            // Delay FIN so a stale pool entry cannot be detected by a socket probe.
+            connections.push(stream);
+        }
+    });
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    for text in ["first", "second"] {
+        assert_eq!(
+            body_text(client.post(proxy.url("/fixture")).send(text).unwrap()),
+            "ok"
+        );
+    }
+    fixture.join().unwrap();
 }
 
 #[test]
