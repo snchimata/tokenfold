@@ -43,13 +43,44 @@ function Assert-Available {
     } finally { $listener.Stop() }
 }
 
+function Show-Registration {
+    # Report only comparisons and element names, never paths, SIDs or task arguments.
+    try { $task = $folder.GetTask($name) }
+    catch [IO.FileNotFoundException] { Write-Host 'Task absent'; return }
+    $d = $task.Definition
+    Write-Host "Task present; triggers=$($d.Triggers.Count) actions=$($d.Actions.Count)"
+    $trigger = $d.Triggers.Item(1)
+    $action = $d.Actions.Item(1)
+    $sd = [Security.AccessControl.RawSecurityDescriptor]::new($task.GetSecurityDescriptor(5))
+    $trustees = @($sid, 'S-1-5-18', 'S-1-5-32-544')
+    $aces = foreach ($ace in $sd.DiscretionaryAcl) {
+        "$($ace.AceType):$($trustees.IndexOf($ace.SecurityIdentifier.Value))"
+    }
+    $elements = [regex]::Matches($d.XmlText, '<([a-zA-Z]+)\b') |
+        ForEach-Object { $_.Groups[1].Value }
+    $id = Get-Generation
+    Write-Host (@{
+        state = [int]$task.State; enabled = $task.Enabled; path = $task.Path.Equals('\' + $name)
+        ownerIndex = $trustees.IndexOf($sd.Owner.Value); aceIndices = @($aces)
+        uri = $d.RegistrationInfo.URI -ceq $task.Path
+        principal = $d.Principal.UserId -ceq $sid; trigger = $trigger.UserId -ceq $sid
+        context = $d.Actions.Context -ceq 'User'; command = $action.Path -ceq $exe
+        directory = $action.WorkingDirectory -ceq $dir
+        arguments = $action.Arguments -ceq ('service-supervisor ' + $id)
+        elements = @($elements)
+    } | ConvertTo-Json -Compress)
+}
+
 function Invoke-Product([string]$Operation, [string]$Expected) {
     $params = @('service', $Operation, '--json', '--config', $config)
     if ($Operation -in 'install','ensure') { $params += @('--proxy', $childExe) }
     if ($Operation -eq 'ensure') { $params += '--installed-only' }
     Write-Host "Checking service $Operation (expected: $Expected)"
     $response = & $exe @params
-    if ($LASTEXITCODE -ne 0) { throw "Product service $Operation failed" }
+    if ($LASTEXITCODE -ne 0) {
+        try { Show-Registration } catch { Write-Host "Registration diagnostic unavailable at line $($_.InvocationInfo.ScriptLineNumber)" }
+        throw "Product service $Operation failed"
+    }
     $result = $response -join [Environment]::NewLine | ConvertFrom-Json
     if ($result.state -cne $Expected -or $result.enabled -isnot [bool] -or
         $result.enabled -ne ($Expected -cne 'not_installed')) {
