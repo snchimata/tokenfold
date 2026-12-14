@@ -107,6 +107,9 @@ jobs:
               --volume "$GITHUB_WORKSPACE/target/sdk-musl-tarballs:/packages:ro" --volume "$installed:/sdk" -w /sdk \
               "$image" npm install --offline --ignore-scripts --omit=optional --no-audit --no-fund \
               "/packages/tokenfold-$version.tgz" "/packages/$addon"
+            native="$installed/node_modules/@tokenfold/native-$NATIVE_PLATFORM/tokenfold.node"
+            cmp target/sdk-musl/tokenfold.node "$native"
+            sha256sum "$native" "target/sdk-musl-tarballs/$addon"
             docker run --rm --network none --read-only --pull=never --user "$(id -u):$(id -g)" \
               --volume "$installed:/sdk:ro" --volume "$GITHUB_WORKSPACE/scripts/smoke-sdk-musl-node.sh:/smoke.sh:ro" -w /sdk \
               "$image" sh /smoke.sh --installed

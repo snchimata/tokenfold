@@ -843,6 +843,8 @@ test("installed musl SDKs run their public SDK calls offline on a read-only file
   assert.match(install[1], /npm install --offline .*"\/packages\/tokenfold-\$version\.tgz" "\/packages\/\$addon"/);
   assert.match(runtime[0], /python -IB \/smoke\.py \/sdk/);
   assert.match(runtime[1], /sh \/smoke\.sh --installed/);
+  assert.ok(musl.includes('native="$installed/node_modules/@tokenfold/native-$NATIVE_PLATFORM/tokenfold.node"'));
+  assert.match(musl, /"\/packages\/\$addon"\s+native=.*\s+cmp target\/sdk-musl\/tokenfold\.node "\$native"\s+sha256sum "\$native" "target\/sdk-musl-tarballs\/\$addon"\s+docker run .*--read-only/);
   for (const api of ["prepare", "prepare_request", "wrap"]) assert.match(python, new RegExp(`\\b${api}\\(`));
   for (const api of ["prepare", "prepareRequest"]) assert.match(node, new RegExp(`\\b${api}\\(`));
   assert.match(python, /errno\.EROFS/);
