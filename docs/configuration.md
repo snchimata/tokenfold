@@ -1813,7 +1813,8 @@ upstream response with `X-TokenFold-Skip-Reason: oversized`, unless another
 passthrough reason applies. A body exactly at the cap is still eligible for
 compression. Eligibility does not guarantee a rewrite. For example, when
 checking provider tool results without a deadline, Tokenfold declines a BPE
-count containing more than 8,192 consecutive ASCII whitespace bytes. It keeps
+count containing a run of more than 8,192 ASCII letters, punctuation bytes,
+or whitespace bytes of the same class. It keeps
 the verified baseline rather than trimming the input or guessing token savings.
 
 Set the cap to `0` to skip inspection of all nonempty forwarding

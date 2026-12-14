@@ -901,6 +901,28 @@ fn deadline_elapsed_with_headroom(
     })
 }
 
+fn untimed_count(estimator: &dyn TokenEstimator, bytes: &[u8]) -> Option<usize> {
+    // Both pinned BPEs can merge one long piece quadratically. Decline the
+    // count rather than split tokens or alter the source. Digits group in threes.
+    const MAX_RUN: usize = 8192;
+    let class = |b: &u8| {
+        (
+            b.is_ascii_whitespace(),
+            b.is_ascii_alphabetic(),
+            b.is_ascii_punctuation(),
+        )
+    };
+    if bytes.len() > MAX_RUN
+        && bytes
+            .chunk_by(|a, b| class(a) == class(b))
+            .any(|run| run.len() > MAX_RUN && class(&run[0]) != (false, false, false))
+        && estimator.info().backend == "tiktoken"
+    {
+        return None;
+    }
+    Some(estimator.count_bytes(bytes))
+}
+
 fn candidate_count(
     estimator: &dyn TokenEstimator,
     policy: &CompressionPolicy,
@@ -908,18 +930,7 @@ fn candidate_count(
     bytes: &[u8],
 ) -> Option<usize> {
     if policy.deadline_ms.is_none() {
-        // Both pinned BPEs can merge a single whitespace run quadratically.
-        // Decline the count rather than split a token or trim the original wire.
-        const MAX_GAP: usize = 8192;
-        if bytes.len() > MAX_GAP
-            && bytes
-                .chunk_by(|a, b| a.is_ascii_whitespace() == b.is_ascii_whitespace())
-                .any(|run| run.len() > MAX_GAP && run[0].is_ascii_whitespace())
-            && estimator.info().backend == "tiktoken"
-        {
-            return None;
-        }
-        return Some(estimator.count_bytes(bytes));
+        return untimed_count(estimator, bytes);
     }
     let mut expired = || deadline_elapsed(policy, start);
     estimator
@@ -1736,7 +1747,10 @@ fn prepare_provider_request(
         };
         tokens
     } else {
-        estimator.count_bytes(payload)
+        let Some(tokens) = untimed_count(&estimator, payload) else {
+            return Ok(unavailable("count_unavailable", reserve_target));
+        };
+        tokens
     };
     let mut info = estimator.info();
     // Without an identified provider model, a local count cannot certify its tokenizer basis.
@@ -5929,6 +5943,19 @@ mod tests {
             &compression_policy(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn untimed_count_bounds_long_ascii_pieces_but_not_numeric_fields() {
+        let estimator = configured_estimator();
+        for byte in *b"x- " {
+            assert_eq!(untimed_count(estimator, &vec![byte; 8193]), None);
+        }
+        let digits = vec![b'1'; 8193];
+        assert_eq!(
+            untimed_count(estimator, &digits),
+            Some(estimator.count_bytes(&digits))
+        );
     }
 
     #[test]
