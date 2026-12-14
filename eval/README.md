@@ -179,6 +179,13 @@ The first two booleans are success labels; `changed` reports whether the
 candidate actually changed the payload. Preserve the underlying wire evidence:
 the script checks identities and outcomes, not the truth of activation labels.
 
+For QA datasets, optionally include a boolean `unanswerable` on **every** row,
+based on the reference, not the model response. The additional
+`by_reported_answerability` breakdown exposes regressions on missing answers
+that gains on answerable questions can mask. Each populated group retains
+no-ops and reports its own nominal interval, not a simultaneous guarantee.
+These labels are self-reported and do not change the overall result.
+
 The report includes content hashes and an active sample floor of 100 tasks.
 It subtracts the 97.5% Wilson interval for losses from the 97.5% Wilson
 interval for gains, using all pairs as denominator. The resulting nominal

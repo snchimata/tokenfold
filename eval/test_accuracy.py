@@ -46,6 +46,32 @@ class AccuracyTests(unittest.TestCase):
         self.observations[0]["changed"] = False
         self.assertFalse(self.evaluate()["sample_floor_met"])
 
+    def test_answerability_split_keeps_no_ops_and_exposes_offsetting_losses(self):
+        self.records[2]["outcome"] = "failure"
+        self.observations[1]["baseline"] = False
+        original = self.evaluate()
+        self.assertNotIn("by_reported_answerability", original)
+        for i, row in enumerate(self.observations):
+            row["unanswerable"] = i % 2 == 0
+        result = self.evaluate()
+        split = result.pop("by_reported_answerability")
+        self.assertNotEqual(result.pop("observations_hash"), original.pop("observations_hash"))
+        self.assertEqual(result, original)
+        self.assertEqual(result["success_delta"], 0)
+        self.assertEqual(split["answerable"]["success_delta"], 1/50)
+        absent = split["unanswerable"]
+        self.assertEqual(absent["tasks"], 51)
+        self.assertEqual(absent["losses"], 1)
+        self.assertEqual(absent["wilson_difference_ci95"], accuracy.delta_interval(0, 1, 51))
+
+    def test_answerability_requires_complete_boolean_labels(self):
+        self.observations[0]["unanswerable"] = True
+        with self.assertRaisesRegex(ValueError, "partial answerability"):
+            self.evaluate()
+        self.observations[0]["unanswerable"] = 1
+        with self.assertRaisesRegex(ValueError, "invalid answerability"):
+            self.evaluate()
+
     def test_outcome_mismatch_duplicate_and_missing_case(self):
         self.observations[0]["candidate"] = True
         with self.assertRaises(ValueError):

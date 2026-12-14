@@ -47,6 +47,7 @@ def evaluate(manifest, records, observations):
     data = cd.read_bytes(observations)
     seen = set()
     active = 0
+    by_answerability = {"answerable": [], "unanswerable": []}
     for line in data.splitlines():
         if not line.strip():
             continue
@@ -59,12 +60,17 @@ def evaluate(manifest, records, observations):
             require(type(row.get(key)) is bool and row[key] is outcomes.get((task, arm)),
                     "case outcome disagrees with paired evidence")
         active += row["changed"]
+        if "unanswerable" in row:
+            require(type(row["unanswerable"]) is bool, "invalid answerability label")
+            label = "unanswerable" if row["unanswerable"] else "answerable"
+            by_answerability[label].append(int(row["candidate"]) - int(row["baseline"]))
     require(len(seen) == n, "missing case observations")
+    require(sum(map(len, by_answerability.values())) in (0, n), "partial answerability labels")
     cells = group["paired_outcomes"]
     gains = cells["raw_failure_candidate_success"]
     losses = cells["raw_success_candidate_failure"]
     interval = delta_interval(gains, losses, n)
-    return {
+    result = {
         "diagnostic_only": True, "experiment_id": m["experiment_id"],
         "manifest_hash": m["content_hash"], "records_hash": imported["source_hash"],
         "observations_hash": cd.hash_bytes(data), "model": m["pins"]["model"],
@@ -78,6 +84,15 @@ def evaluate(manifest, records, observations):
         "conditional_failure_rate": group["conditional_failure_rate"],
         "claim_blockers": imported["claim_blockers"],
     }
+    for label, deltas in by_answerability.items():
+        if deltas:
+            gains, losses = deltas.count(1), deltas.count(-1)
+            result.setdefault("by_reported_answerability", {})[label] = {
+                "tasks": len(deltas), "gains": gains, "losses": losses,
+                "success_delta": (gains-losses)/len(deltas),
+                "wilson_difference_ci95": delta_interval(gains, losses, len(deltas)),
+            }
+    return result
 
 
 if __name__ == "__main__":
