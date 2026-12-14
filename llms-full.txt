@@ -2234,6 +2234,11 @@ compressed. The adapter preserves call IDs, tool inputs, item order, non-text
 parts and `previous_response_id`. Incomplete or mismatched visible call batches
 are kept unchanged.
 
+For a matched Codex `exec_command` call, the Responses adapter can also
+minify a complete JSON object or array after a successful exit. It preserves
+the command header, original token count and final line ending. Running
+sessions and failed commands do not qualify for this optimization.
+
 A wrapped Codex MCP result can be minified when it
 matches an MCP function call visible in the request. Only the JSON inside
 its text blocks is minified. Timing, framing, non-text blocks, and other
