@@ -25,8 +25,47 @@ jobs:
       - run: git rev-parse HEAD 'HEAD^{tree}'
       - run: cargo build --locked --release -p tokenfold-cli -p tokenfold-proxy --bin tokenfold --bin tokenfold-proxy
       - name: Verify shipped service install, restart, crash recovery and uninstall
+        id: lifecycle
         env:
           TOKENFOLD_WINDOWS_PRODUCT_TEST: '1'
         run: |
           $env:RUNNER_ENVIRONMENT = '${{ runner.environment }}'
           powershell.exe -NoProfile -NonInteractive -File tests/spikes/windows_service_lifecycle.ps1 -Cli target/release/tokenfold.exe -Proxy target/release/tokenfold-proxy.exe
+      - name: Isolate cold shell and scheduler timings after lifecycle failure
+        if: failure() && steps.lifecycle.outcome == 'failure' && runner.environment == 'github-hosted'
+        shell: python
+        run: |
+          import os, subprocess, time
+          from pathlib import Path
+
+          root = Path(os.environ["SystemRoot"])
+          system = root / "System32"
+          ps = system / "WindowsPowerShell/v1.0"
+          env = dict(SystemRoot=str(root), WINDIR=str(root), PATH=str(system),
+                     PSModulePath=str(ps / "Modules"))
+          # No registration. Only fixed stage markers are logged, never shell diagnostics.
+          script = r"""
+          $ErrorActionPreference = 'Stop'
+          [Console]::WriteLine('ready')
+          $scheduler = New-Object -ComObject Schedule.Service
+          [Console]::WriteLine('created')
+          $scheduler.Connect()
+          [Console]::WriteLine('connected')
+          $null = $scheduler.GetFolder('\')
+          [Console]::WriteLine('folder')
+          """
+          for profile in (False, True):
+              if profile:
+                  env["USERPROFILE"] = os.environ["USERPROFILE"]
+              start = time.monotonic()
+              try:
+                  result = subprocess.run([ps / "powershell.exe", "-NoLogo", "-NoProfile",
+                      "-NonInteractive", "-Command", script], cwd=system, env=env,
+                      creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
+                      capture_output=True, timeout=45)
+                  output, status = result.stdout, result.returncode
+              except subprocess.TimeoutExpired as error:
+                  output, status = error.stdout or b"", "timeout"
+              stages = [s for s in ("ready", "created", "connected", "folder")
+                        if s.encode() in output.splitlines()]
+              print(profile, status, round(time.monotonic() - start, 2), stages)

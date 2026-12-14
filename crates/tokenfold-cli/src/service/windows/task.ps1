@@ -83,6 +83,11 @@ try {
     $scheduler = New-Object -ComObject Schedule.Service
     $scheduler.Connect()
     $folder = $scheduler.GetFolder('\')
+    # Without a manifest only absence is acceptable. No definition to compare.
+    if (!$generation) {
+        [Console]::Out.WriteLine((Read-Snapshot).State)
+        exit 0
+    }
     $def = $scheduler.NewTask(0)
     $def.RegistrationInfo.URI = $path
     $def.Principal.Id = 'User'
