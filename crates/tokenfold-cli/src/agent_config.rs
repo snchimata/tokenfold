@@ -181,6 +181,15 @@ struct State {
     stage: PathBuf,
 }
 
+struct ConfigLock(File);
+
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the descriptor until exec, even with CLOEXEC.
+        let _ = self.0.unlock();
+    }
+}
+
 impl State {
     fn for_path(path: &Path, integration: Integration) -> Result<Self, TokenFoldError> {
         let root = data_dir();
@@ -216,7 +225,7 @@ impl State {
         })
     }
 
-    fn lock(&self) -> Result<File, TokenFoldError> {
+    fn lock(&self) -> Result<ConfigLock, TokenFoldError> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -234,7 +243,7 @@ impl State {
             .open(self.lock_path()?)?;
         lock.try_lock()
             .map_err(|_| config_error("agent configuration is locked by another operation"))?;
-        Ok(lock)
+        Ok(ConfigLock(lock))
     }
 
     fn lock_path(&self) -> Result<PathBuf, TokenFoldError> {

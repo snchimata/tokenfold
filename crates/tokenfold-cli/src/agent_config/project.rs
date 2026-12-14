@@ -18,7 +18,7 @@ pub(crate) struct ProjectRoute {
     path: PathBuf,
     integration: Integration<'static>,
     state: State,
-    _lock: File,
+    _lock: ConfigLock,
     active: bool,
 }
 
@@ -195,9 +195,16 @@ mod tests {
         let first = "http://127.0.0.1:31001";
         let second = "http://127.0.0.1:31002";
         let route = start(first).unwrap();
+        #[cfg(unix)]
+        let inherited = route._lock.0.try_clone().unwrap();
         assert!(state().lock().is_err());
         assert!(check_hook(HOOK, &state()).is_err());
         drop(route);
+        #[cfg(unix)]
+        {
+            let _reacquired = state().lock().unwrap();
+            drop(inherited);
+        }
         assert!(!path.exists());
 
         let original = b"{ \"env\": {\"KEEP\": \"yes\"} }\r\n";
