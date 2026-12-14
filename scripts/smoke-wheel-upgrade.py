@@ -20,6 +20,10 @@ def probe(mode):
     folded = Path("legacy.folded")
     stub = Path(tf.__file__).with_name("lowlevel.pyi")
     if mode == "candidate":
+        import tomllib
+        runtime = ROOT / "packages/tokenfold-select-runtime/pyproject.toml"
+        expected = tomllib.loads(runtime.read_text(encoding="utf8"))["project"]["version"]
+        assert version("tokenfold") == expected
         assert not stub.exists() and not hasattr(tf, "fit")
         assert tf.prepare({"answer": 42}).output == '{"answer":42}'
         assert tf.restore(folded.read_text(encoding="utf8")) == fixture["original_payload"]

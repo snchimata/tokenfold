@@ -13,7 +13,7 @@ html = ["tokenfold-core/html"]
 mcp = ["dep:tokenfold-rag"]
 
 [dependencies]
-tokenfold-rag = { version = "0.6.2", path = "../tokenfold-rag", optional = true }
-tokenfold-core = { version = "0.6.2", path = "../tokenfold-core" }
+tokenfold-rag = { version = "0.7.0-beta.1", path = "../tokenfold-rag", optional = true }
+tokenfold-core = { version = "0.7.0-beta.1", path = "../tokenfold-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }

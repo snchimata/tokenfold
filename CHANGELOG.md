@@ -4,12 +4,12 @@
 ## [Unreleased]
 
 - Add a Windows Task Scheduler backend for `tokenfold service` with an
-  interactive user task and one bounded proxy recovery. Native lifecycle
-  qualification is pending.
+  interactive user task and one bounded proxy recovery. Install, restart,
+  crash recovery and uninstall passed on a hosted Windows runner.
 
 - Add a macOS GUI LaunchAgent backend for `tokenfold service`. The CLI
-  checks the file and loaded job before changing either. Native lifecycle
-  qualification is pending; Claude service profiles still require Linux.
+  checks the file and loaded job before changing either. Lifecycle checks
+  passed on Intel and Apple silicon. Claude service profiles still require Linux.
 
 - Store constant fields once per repeated log template, including in mixed text.
   Preserve identifiers in one-off log lines when folding repeated templates.

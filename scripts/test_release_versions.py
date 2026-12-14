@@ -72,7 +72,7 @@ class ReleaseVersions(unittest.TestCase):
         lock_path = manifest_path.with_name("package-lock.json")
         manifest = json.loads(manifest_path.read_bytes())
         expected = json.loads(lock_path.read_bytes())
-        version = "0.7.0-beta.1"
+        version = "0.7.0-beta.2" if self.version == "0.7.0-beta.1" else "0.7.0-beta.1"
         manifest["version"] = expected["version"] = expected["packages"][""]["version"] = version
         for name in manifest["optionalDependencies"]:
             manifest["optionalDependencies"][name] = version

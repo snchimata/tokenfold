@@ -14,8 +14,8 @@ crate-type = ["cdylib"]
 html = ["tokenfold-adapters/html"]
 
 [dependencies]
-tokenfold-core = { version = "0.6.2", path = "../tokenfold-core" }
-tokenfold-adapters = { version = "0.6.2", path = "../tokenfold-adapters" }
+tokenfold-core = { version = "0.7.0-beta.1", path = "../tokenfold-core" }
+tokenfold-adapters = { version = "0.7.0-beta.1", path = "../tokenfold-adapters" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 napi = { version = "3", default-features = false, features = ["napi8", "dyn-symbols"] }

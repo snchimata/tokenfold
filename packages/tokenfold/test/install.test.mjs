@@ -160,6 +160,10 @@ test('fresh packed install outside checkout: public SDK, CLI launcher, missing a
         const candidate=phase==='candidate';
         call(['install','--offline','--ignore-scripts','--no-audit','--no-fund','--omit=optional',
           ...(candidate ? archives : prior)],upgrade);
+        for (const pkg of ['tokenfold','@tokenfold/native-'+platform]) {
+          const installed=JSON.parse(readFileSync(join(upgrade,'node_modules',pkg,'package.json')));
+          assert.equal(installed.version,candidate ? version : '0.6.2',phase+' '+pkg);
+        }
         if (phase==='prior') old=readFileSync(binary);
         assert.ok(readFileSync(binary).equals(candidate ? readFileSync(join(stage,'tokenfold.node')) : old));
         execFileSync(process.execPath,['--input-type=module','-e',`
