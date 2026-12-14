@@ -12582,6 +12582,38 @@ fn observe_reports_only_unambiguous_secret_free_wire_prefixes() {
 
 #[test]
 fn observe_counts_provider_source_blocks_in_stable_and_token_modes() {
+    check_observed_blocks(spawn_echo_upstream_for);
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "raw close gate: run explicitly in hosted Windows debug and distribution qualification"
+)]
+fn observed_blocks_survive_immediate_upstream_close() {
+    check_observed_blocks(|requests| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let captured = received.clone();
+        thread::spawn(move || {
+            for _ in 0..requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let (_, _, body) =
+                    small_framed_response(&mut BufReader::new(&stream), "observed request");
+                *captured.lock().unwrap() = body;
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n").unwrap();
+                stream.write_all(br#"{"echo":true}"#).unwrap();
+            }
+        });
+        (addr, received)
+    });
+}
+
+fn check_observed_blocks(upstream: impl Fn(usize) -> (String, Arc<Mutex<Vec<u8>>>)) {
     let system = r#"{"role":"system","content":"guide"}"#;
     let user = r#"{"role":"user", "content":"private-block-query"}"#;
     let instructions = r#""follow the guide""#;
@@ -12616,7 +12648,7 @@ fn observe_counts_provider_source_blocks_in_stable_and_token_modes() {
         ),
     ];
     for token in [false, true] {
-        let (addr, received) = spawn_echo_upstream_for(cases.len());
+        let (addr, received) = upstream(cases.len());
         let mut args = vec![
             "--workers",
             "1",
@@ -12634,11 +12666,14 @@ fn observe_counts_provider_source_blocks_in_stable_and_token_modes() {
                 .send(body.as_bytes())
                 .unwrap();
             assert_eq!(response.status(), 200);
+            assert_eq!(body_text(response), r#"{"echo":true}"#);
             assert_eq!(received.lock().unwrap().as_slice(), body.as_bytes());
         }
         let events = wait_for_events(&proxy, cases.len());
         assert_eq!(events.len(), cases.len());
         for (event, (path, _, expected)) in events.iter().zip(&cases) {
+            assert_eq!(event.upstream_status, Some(200));
+            assert_eq!(event.completion, CompletionState::Completed);
             assert_eq!(event.status.as_deref(), Some("observed"));
             let blocks = event
                 .blocks

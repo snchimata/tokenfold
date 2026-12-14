@@ -10,6 +10,7 @@ PROXY = (
     "ordinary_websocket_offer_gets_the_complete_http_fallback_response",
     "websocket_relay_requires_verified_tls_and_preserves_early_bytes",
     "retrieval_errors_deliver_full_bodies_on_raw_connection_close",
+    "observed_blocks_survive_immediate_upstream_close",
     "retrieval_refusal_delivers_the_full_body_after_client_half_close",
     "a_refused_request_with_a_body_returns_the_refusal_instead_of_resetting",
     "a_full_worker_queue_refuses_a_normal_expect_request_before_continue",
