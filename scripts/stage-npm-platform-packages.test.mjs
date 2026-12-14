@@ -1,7 +1,7 @@
 ﻿import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, readdir, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { execFileSync, execSync } from "node:child_process";
+import { copyFile, lstat, mkdtemp, mkdir, readFile, readdir, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -17,7 +17,21 @@ const assetNames = [
   "tokenfold-x86_64-pc-windows-msvc.exe",
 ];
 
-async function fixture() {
+const packages = [
+  "cli-darwin-x64",
+  "cli-darwin-arm64",
+  "cli-linux-x64",
+  "cli-linux-arm64",
+  "cli-win32-x64",
+];
+const host = "cli-" + process.platform + "-" + process.arch;
+
+async function digest(path) {
+  return createHash("sha256").update(await readFile(path)).digest("hex");
+}
+
+async function fixture(nativeDir) {
+  const nativeAsset = nativeDir && assetNames[packages.indexOf(host)];
   const directory = await mkdtemp(join(tmpdir(), "tokenfold-npm-stage-"));
   const assets = join(directory, "assets");
   const output = join(directory, "output");
@@ -26,9 +40,14 @@ async function fixture() {
     const ext = name.endsWith(".exe") ? ".exe" : "";
     const archive = `${name.slice(0, name.length - ext.length)}.tar.gz`;
     const members = [`tokenfold${ext}`, `tokenfold-proxy${ext}`];
-    for (const member of members) await writeFile(join(directory, member), `fixture:${name}:${member}`);
+    for (const member of members) {
+      const destination = join(directory, member);
+      if (name === nativeAsset) {
+        await copyFile(join(nativeDir, member), destination);
+      } else await writeFile(destination, `fixture:${name}:${member}`);
+    }
     execFileSync("tar", ["-czf", `assets/${archive}`, ...members], { cwd: directory });
-    const checksum = createHash("sha256").update(await readFile(join(assets, archive))).digest("hex");
+    const checksum = await digest(join(assets, archive));
     await writeFile(join(assets, `${archive}.sha256`), `${checksum}  ${archive}\n`);
   }
   return { assets, directory, output };
@@ -38,13 +57,6 @@ test("stages five exact-version platform packages with verified checksums", asyn
   const { assets, directory, output } = await fixture();
   try {
     execFileSync(process.execPath, [script, version, assets, output], { cwd: root });
-    const packages = [
-      "cli-darwin-x64",
-      "cli-darwin-arm64",
-      "cli-linux-x64",
-      "cli-linux-arm64",
-      "cli-win32-x64",
-    ];
     for (const [index, packageDirectory] of packages.entries()) {
       const manifest = JSON.parse(await readFile(join(output, packageDirectory, "package.json")));
       assert.equal(manifest.version, version);
@@ -83,7 +95,8 @@ test("rejects a mismatched platform checksum", async () => {
 });
 
 test("stages the five platforms from one manifest with no public archive sidecars", async () => {
-  const { assets, directory, output } = await fixture();
+  const nativeDir = process.env.TOKENFOLD_TEST_NPM_BIN_DIR;
+  const { assets, directory, output } = await fixture(nativeDir);
   try {
     const sidecars = (await readdir(assets)).filter(name => name.endsWith(".sha256"));
     const sums = await Promise.all(sidecars.map(name => readFile(join(assets, name), "utf8")));
@@ -91,6 +104,26 @@ test("stages the five platforms from one manifest with no public archive sidecar
     for (const name of sidecars) await unlink(join(assets, name));
     execFileSync(process.execPath, [script, version, assets, output], { cwd: root, stdio: "pipe" });
     assert.equal((await readdir(output)).length, 5);
+    if (!nativeDir) return;
+    assert.ok(packages.includes(host));
+    const cwd = join(directory, "smoke");
+    await mkdir(cwd);
+    await writeFile(join(cwd, "package.json"), '{"private":true}');
+    execSync("npm install --offline --ignore-scripts --install-links --omit=optional --no-audit --no-fund ../output/" + host, { cwd });
+    const installed = join(cwd, "node_modules", "@tokenfold", host);
+    assert.ok((await lstat(installed)).isDirectory(), "expected a packed copy, not a link");
+    assert.equal(JSON.parse(await readFile(join(installed, "package.json"))).version, version);
+    const windows = process.platform === "win32";
+    for (const name of ["tokenfold", "tokenfold-proxy"]) {
+      const file = windows ? name + ".exe" : name;
+      const expected = await digest(join(nativeDir, file));
+      assert.equal(await digest(join(installed, "bin", file)), expected);
+      assert.equal(await readFile(join(installed, "bin", file + ".sha256"), "utf8"), expected + "  " + file + "\n");
+      console.log(host, file, expected);
+    }
+    const shim = windows ? "node_modules\\.bin\\tokenfold-proxy.cmd" : "./node_modules/.bin/tokenfold-proxy";
+    assert.equal(execSync(shim + " --version", { cwd, encoding: "utf8" }).trim(), "tokenfold-proxy " + version);
+    console.log("Installed native npm proxy verified:", host, version);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

@@ -40,3 +40,10 @@ jobs:
           TOKENFOLD_MACOS_PRODUCT_TEST: '1'
         run: |
           RUNNER_ENVIRONMENT="${{ runner.environment }}" python3 -I tests/spikes/macos_service_lifecycle.py
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Install and verify the same-run npm proxy offline
+        env:
+          TOKENFOLD_TEST_NPM_BIN_DIR: target/release
+        run: node --test scripts/stage-npm-platform-packages.test.mjs

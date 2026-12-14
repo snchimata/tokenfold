@@ -30,3 +30,10 @@ jobs:
         run: |
           $env:RUNNER_ENVIRONMENT = '${{ runner.environment }}'
           powershell.exe -NoProfile -NonInteractive -File tests/spikes/windows_service_lifecycle.ps1 -Cli target/release/tokenfold.exe -Proxy target/release/tokenfold-proxy.exe
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Install and verify the same-run npm proxy offline
+        env:
+          TOKENFOLD_TEST_NPM_BIN_DIR: target/release
+        run: node --test scripts/stage-npm-platform-packages.test.mjs

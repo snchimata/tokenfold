@@ -158,6 +158,13 @@ jobs:
           sha256sum "$context"/tokenfold*
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           RUNNER_ENVIRONMENT=github-hosted bash scripts/smoke-container.sh "$context" "$ARCH" "$version" "$MACHINE"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Install and verify the same-run npm proxy offline
+        env:
+          TOKENFOLD_TEST_NPM_BIN_DIR: ${{ runner.temp }}/image-context
+        run: node --test scripts/stage-npm-platform-packages.test.mjs
 
   windows-product-service:
     if: >-
