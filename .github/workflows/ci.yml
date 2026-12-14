@@ -142,6 +142,7 @@ jobs:
           persist-credentials: false
       - name: Check native compact image without publishing
         env:
+          TOKENFOLD_BUILD_METADATA: ${{ runner.temp }}/compact-build.json
           ARCH: ${{ matrix.arch }}
           MACHINE: ${{ matrix.machine }}
           RUST_ALPINE: rust:1.98.1-alpine3.23@sha256:94a43bda4fd9b71fa3a74621c0982a646f83c7d1a3ba52bb4b7ddfd76d4dca93

@@ -35,6 +35,9 @@ output=()
 if [[ $store == *io.containerd.snapshotter.v1* ]]; then
     output=(--output type=image,compression=zstd,compression-level=15,force-compression=true)
 fi
+if [[ -n ${TOKENFOLD_BUILD_METADATA:-} ]]; then
+    output+=(--metadata-file "$TOKENFOLD_BUILD_METADATA")
+fi
 docker build --platform "linux/$arch" -f Dockerfile -t "$image" "${output[@]}" "$context"
 test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$arch"
 test "$(docker image inspect --format '{{.Config.User}}' "$image")" = '65532:65532'
@@ -81,6 +84,23 @@ for binary in tokenfold tokenfold-proxy; do
     docker cp "$name:/usr/local/bin/$binary" - | tar -xO | cmp "$context/$binary" -
 done
 echo "Verified image config: $image_id"
+if [[ -n ${TOKENFOLD_BUILD_METADATA:-} ]]; then
+    python3 - "$TOKENFOLD_BUILD_METADATA" "$image_id" <<'PY'
+import hashlib, json, re, sys
+with open(sys.argv[1], "rb") as stream:
+    build = json.load(stream)
+config = build["containerimage.config.digest"]
+digest = build["containerimage.digest"]
+predicate = build["buildx.build.provenance"]
+if config != sys.argv[2] or not re.fullmatch("sha256:[a-f0-9]{64}", digest):
+    sys.exit("Buildx digest does not identify the tested image")
+if predicate.get("buildDefinition", predicate).get("buildType") != "https://mobyproject.org/buildkit@v1":
+    sys.exit("Missing Buildx provenance")
+# Never dump build arguments or local paths to the job log.
+encoded = json.dumps(predicate, sort_keys=True, separators=(",", ":")).encode()
+print("Buildx result:", digest, "provenance SHA256:", hashlib.sha256(encoded).hexdigest())
+PY
+fi
 (cd "$context" && sha256sum tokenfold tokenfold-proxy)
 if docker run --rm --network none --entrypoint /usr/local/bin/tokenfold-proxy "$image" \
     --healthcheck --bind 0.0.0.0:8787; then

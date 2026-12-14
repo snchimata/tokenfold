@@ -605,6 +605,10 @@ test("native compact image checks are read-only and limited to labeled same-repo
   assert.match(check, /ubuntu-24\.04, arch: amd64[\s\S]*ubuntu-24\.04-arm, arch: arm64/);
   assert.match(check, /cargo build --profile compact-container-rehearsal --locked .*--features tokenfold-core\/compact-tokenizers/);
   assert.match(check, /RUNNER_ENVIRONMENT=github-hosted bash scripts\/smoke-container\.sh/);
+  assert.ok(check.includes('TOKENFOLD_BUILD_METADATA: ${{ runner.temp }}/compact-build.json'));
+  const smoke = readFileSync(new URL("./smoke-container.sh", import.meta.url), "utf8");
+  assert.ok(smoke.includes('output+=(--metadata-file "$TOKENFOLD_BUILD_METADATA")'));
+  assert.ok(smoke.includes('python3 - "$TOKENFOLD_BUILD_METADATA" "$image_id"'));
   assert.doesNotMatch(check, /docker push|upload-artifact|: write/);
 });
 
