@@ -112,6 +112,7 @@ jobs:
         with:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - run: python scripts/test_native_installers.py -v
       - run: cargo test --workspace --locked
       - name: Pinned tokenizer reference
         run: cargo test -p tokenfold-core --locked --features hf-tokenizer --test model_tokenizers -j 1
@@ -710,6 +711,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
+      - run: python3 scripts/test_native_installers.py -v
       - run: python3 scripts/test_stage_release_assets.py
       - run: python3 -I scripts/test_stage_python_distributions.py
       - run: python3 scripts/test_bundle_release_sboms.py
