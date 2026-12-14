@@ -5072,39 +5072,53 @@ limit = 12
     );
     std::fs::write(&config, config_text(&store)).unwrap();
 
-    let keys = [
-        "sk-TESTONLY0123456789abcdefghijkl",
-        "sk-ant-api03-synthetic_wrap_never_a_key",
-        "sk-proj-synthetic_wrap_never_a_key",
-        "ghp_synthetic_wrap_never_a_key",
-        "github_pat_synthetic_wrap_never_a_key",
+    // A combined blob alone lets one detected credential hide another missed store veto.
+    let (before, after) = head.split_at(head.len() / 2);
+    let check_omitted = |raw: &str, masked: &str| {
+        let input = format!("{before}{raw}\n{after}{tail}");
+        let output = wrapped(&blob(input.as_bytes()), true);
+        assert_eq!(output, format!("{before}{masked}\n{after}{tail}"));
+        assert!(!store.exists(), "screening must precede store creation");
+    };
+    let api_key = "[REDACTED:api_key]";
+    let vectors = [
+        ("sk-TESTONLY0123456789abcdefghijkl", api_key),
+        ("sk-ant-api03-synthetic_wrap_never_a_key", api_key),
+        ("sk-proj-synthetic_wrap_never_a_key", api_key),
+        ("sk-test-only-hyphenated-wrap-key", api_key),
+        ("ghp_synthetic_wrap_never_a_key", api_key),
+        ("github_pat_synthetic_wrap_never_a_key", api_key),
+        (
+            "eyJsynthetic123456789.fixture_PAYLOAD-987654321.TESTONLY-signature",
+            "[REDACTED:jwt]",
+        ),
+        ("AKIAIOSFODNN7EXAMPLE", "[REDACTED:aws_key]"),
+        (
+            "Bearer synthetic-wrap-only.12345.example-test-0123456789",
+            "Bearer [REDACTED:bearer_token]",
+        ),
+        (
+            "https://user:synthetic-123456789-TEST-only@example.invalid/",
+            "https://[REDACTED-BASIC-AUTH]@example.invalid/",
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----\nVEVTVC1PTkxZ\n-----END PRIVATE KEY-----",
+            "[REDACTED:private_key]",
+        ),
+        (
+            "-----BEGIN RSA PRIVATE KEY-----\nVEVTVC1PTkxZ\n-----END RSA PRIVATE KEY-----",
+            "[REDACTED:private_key]",
+        ),
     ];
-    let pem_body = "VEVTVC1PTkxZLU5PVC1BLVJFQUwtS0VZ";
-    let secrets = format!(
-        "{}\n-----BEGIN PRIVATE KEY-----\n{pem_body}\n-----END PRIVATE KEY-----\n",
-        keys.join("\n")
-    );
-    let secret = format!(
-        "{}{}{}{}",
-        &head[..head.len() / 2],
-        secrets,
-        &head[head.len() / 2..],
-        tail
-    );
-    let secret_output = wrapped(&blob(secret.as_bytes()), true);
-    assert!(secret_output.starts_with("test case_000"));
-    assert!(secret_output.ends_with(tail));
-    assert!(secret_output.contains("test case_100"));
-    for raw in keys.into_iter().chain([pem_body]) {
-        assert!(!secret_output.contains(raw));
+    for (raw, masked) in vectors {
+        check_omitted(raw, masked);
     }
-    assert_eq!(
-        secret_output.matches("[REDACTED:api_key]").count(),
-        keys.len()
+    // The no-growth fallback uses a compact mask for short tokens.
+    check_omitted("eyJx.y.z", "*");
+    check_omitted(
+        &vectors.map(|(raw, _)| raw).join("\n"),
+        &vectors.map(|(_, masked)| masked).join("\n"),
     );
-    assert!(secret_output.contains("[REDACTED:private_key]"));
-    assert!(!secret_output.contains("tokenfold:retrieve"));
-    assert!(!store.exists());
 
     std::fs::write(
         &config,
