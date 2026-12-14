@@ -244,13 +244,32 @@ def test_resident_fake_selection_cache_consent_and_no_base_start(runtime):
         assert not (root / "pids").exists()
         counter.calls.clear()
         result = client.fit(optional_context(), target_tokens=20, allow_selection=True)
-        assert result.payload == "query" and result.selection_applied
+        assert result.selection_applied, (result.reason, result.receipt.timings_ms)
+        assert result.payload == "query"
         assert result.groups_dropped == ("a", "b")
         assert result.receipt.scorer_attempted and result.receipt.scorer_succeeded
         assert result.receipt.scorer.qualification == "unqualified"
         assert len(counter.calls) == 2, "required-only candidate reused, not recounted"
         client.warmup(); client.warmup()
         assert len((root / "pids").read_text().splitlines()) == 1
+
+
+def test_resident_startup_timeout_keeps_baseline_then_recovers(runtime):
+    config, root = runtime
+    mode = root / "mode"
+    mode.write_text("startup_timeout")
+    with tf.Tokenfold(counter=LengthCounter(), select=config) as client:
+        baseline = client.fit(optional_context(), target_tokens=20)
+        result = client.fit(optional_context(), target_tokens=20, allow_selection=True)
+        assert result.reason == "scorer_timeout"
+        assert not result.selection_applied and result.groups_kept == ("a", "b")
+        assert result.payload == baseline.payload
+        assert result.receipt.scorer_attempted and not result.receipt.scorer_succeeded
+        assert result.receipt.timings_ms.startup is not None
+        mode.write_text("normal")
+        recovered = client.fit(optional_context(), target_tokens=20, allow_selection=True)
+        assert recovered.selection_applied, (recovered.reason, recovered.receipt.timings_ms)
+        assert recovered.payload == "query" and recovered.receipt.scorer_succeeded
 
 
 def test_scorer_failure_checked_error_retains_baseline(runtime):
