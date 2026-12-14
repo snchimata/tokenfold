@@ -87,6 +87,9 @@ no registered run, and closed ports. For noninteractive launches it also checks
 that the first resumed POST preserves the original wire bytes through the last
 prior input item, the prompt cache key and the tool catalog. This does not
 measure provider cache hits or require identical per-request metadata.
+The plain noninteractive launcher also calls a synthetic read-only MCP tool,
+checks all 36 rows as compact JSON, and verifies the resumed wire prefix
+through that tool result.
 On Windows, add `--interactive` to test
 stock Codex and `resume --last` in a pseudoterminal. This optional spike needs
 `pywinpty==3.1.2` in the test Python environment; it is not a Tokenfold

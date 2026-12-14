@@ -19,11 +19,11 @@ FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "agent-replay" / "c
 WINDOWS = os.name == "nt"
 
 
-def fixture_rows():
-    return [{"name": f"fixture-{i:04}", "status": "complete", "check": "fixture constant", "value": i} for i in range(120)]
+def fixture_rows(count=120):
+    return [{"name": f"fixture-{i:04}", "status": "complete", "check": "fixture constant", "value": i} for i in range(count)]
 
 
-def mcp_fixture():
+def mcp_fixture(count=120):
     for line in sys.stdin:
         msg = json.loads(line)
         if "id" not in msg:
@@ -37,11 +37,12 @@ def mcp_fixture():
             }
         elif method == "tools/list":
             result = {"tools": [{
-                "name": "emit", "description": "Emit deterministic synthetic data",
+                "name": "emit", "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+                "description": "Emit deterministic synthetic data",
                 "inputSchema": {"type": "object", "properties": {}},
             }]}
         elif method == "tools/call" and msg["params"]["name"] == "emit":
-            result = {"content": [{"type": "text", "text": json.dumps(fixture_rows(), indent=10)}]}
+            result = {"content": [{"type": "text", "text": json.dumps(fixture_rows(count), indent=10)}]}
         else:
             result = {}
         print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)

@@ -27,10 +27,13 @@ FIXTURE_KEY = "tokenfold-fixture-only"
 PROMPTS = ["Reply to fixture first-note-37; use no tools.", "Reply to fixture resume-note-42; use no tools."]
 
 
-def response_events(model, turn, answer=ANSWER, search=None):
+def response_events(model, turn, answer=ANSWER, search=None, emit=False):
     text = {"type": "output_text", "text": answer, "annotations": []}
     item = {"id": f"msg_fixture_{turn}", "type": "message", "role": "assistant", "status": "completed", "content": [text]}
-    if search:
+    if emit:
+        item = {"type": "function_call", "name": "emit", "namespace": "mcp__fixture",
+                "arguments": "{}", "call_id": "call_fixture_emit", "id": "fc_fixture_emit", "status": "completed"}
+    elif search:
         item = {"type": "tool_search_call", "id": f"ts_fixture_{turn}", "call_id": search,
                 "status": "completed", "execution": "client",
                 "arguments": {"query": "tokenfold_retrieve", "limit": 5}}
@@ -43,7 +46,7 @@ def response_events(model, turn, answer=ANSWER, search=None):
     }
     for event in (
         {"type": "response.created", "response": {**response, "output": [], "status": "in_progress"}},
-        *([] if search else [{"type": "response.output_item.added", "output_index": 0, "item": {**item, "content": []}},
+        *([] if search or emit else [{"type": "response.output_item.added", "output_index": 0, "item": {**item, "content": []}},
         {"type": "response.output_text.delta", "item_id": item["id"], "output_index": 0, "content_index": 0, "delta": answer}]),
         {"type": "response.output_item.done", "output_index": 0, "item": item},
         {"type": "response.completed", "response": response},
@@ -212,6 +215,7 @@ def probe(codex, tokenfold, launcher=False, interactive=False, mcp=False):
     events = []
     received_prompts = []
     launcher_requests = []
+    exercise_tool = launcher and not interactive and not mcp
     retrieve_offers = []
     searches = set()
     thread_ids = []
@@ -275,7 +279,8 @@ def probe(codex, tokenfold, launcher=False, interactive=False, mcp=False):
                     and any(tool.get("type") == "tool_search" for tool in tools)):
                 searches.add(newest)
                 search = search_id
-            stream = response_events(body["model"], len(received_prompts), answer, search)
+            stream = response_events(body["model"], len(received_prompts), answer, search,
+                                     emit=exercise_tool and len(received_prompts) == 1)
             self.reply(200, b"".join(stream), "text/event-stream")
 
     with (tempfile.TemporaryDirectory(prefix="tokenfold-codex-") as temp,
@@ -304,6 +309,11 @@ def probe(codex, tokenfold, launcher=False, interactive=False, mcp=False):
                 f'name = "Unused fixture"\nbase_url = "{base}/must-not-use"\nwire_api = "responses"\n',
                 encoding="utf8",
             )
+            if exercise_tool:
+                with config_path.open("a", encoding="utf8") as config:
+                    print("[mcp_servers.fixture]", file=config)
+                    print("command =", json.dumps(sys.executable), file=config)
+                    print("args =", json.dumps(["-B", str(Path(__file__).resolve()), "--mcp-fixture"]), file=config)
             auth_path = Path(temp) / "codex/auth.json"
             auth_before = json.dumps({
                 "auth_mode": "apikey",
@@ -389,7 +399,16 @@ def probe(codex, tokenfold, launcher=False, interactive=False, mcp=False):
                 assert tuple(range(i + 1)) in received_prompts[before_prompts:], received_prompts
                 if launcher:
                     if i and not interactive:
-                        # Compare the first POST of each launch, before any deferred tool lookup.
+                        if exercise_tool:
+                            from claude_compaction_loopback import fixture_rows
+                            assert before_prompts == 2, "expected one tool round trip"
+                            followup = launcher_requests[1]
+                            output = json.loads(followup)["input"][-1]
+                            assert output["call_id"] == "call_fixture_emit"
+                            parts = json.loads(output["output"].split("\nOutput:\n", 1)[1])
+                            assert parts[0]["text"] == json.dumps(fixture_rows(TOOL_ROWS), separators=(",", ":"))
+                            check_resume_prefix(followup, launcher_requests[before_prompts])
+                        # Also compare before any deferred tool lookup.
                         check_resume_prefix(launcher_requests[0], launcher_requests[before_prompts])
                     assert any(retrieve_offers[before_prompts:]) == mcp, (
                         f"unexpected Tokenfold retrieval tool availability on turn {i + 1} (mcp={mcp})"
@@ -448,7 +467,14 @@ def probe(codex, tokenfold, launcher=False, interactive=False, mcp=False):
                       "blocked_other_connects": events.count("denied_connect"), "resumed": True, "completed": True}))
 
 
+# Stay below the stock Codex tool truncation limit.
+TOOL_ROWS = 36
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--mcp-fixture"]:
+        from claude_compaction_loopback import mcp_fixture
+        mcp_fixture(TOOL_ROWS)
+        sys.exit(0)
     if sys.argv[1:2] == ["--check-console-cleanup"]:
         # Keep the same pseudoconsole alive long enough to observe after Tokenfold exits.
         from ctypes import WinDLL, WinError, byref
