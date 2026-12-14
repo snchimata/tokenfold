@@ -141,6 +141,13 @@ sessions nor held-out downstream task-fidelity evidence. Compare prefix-valid
 outcomes and guard failures separately; do not reuse the original suite's
 Headroom observations as holdout evidence.
 
+Managed Tokenfold holdout reports are checked against the full expected
+forwarded digest and byte length, not just cache prefixes. Only minification
+inside the two structured tool results is permitted. Logs, search matches,
+exceptions, instructions and tool metadata must survive unchanged. This is
+a fixture-specific integrity check, not a model accuracy test or a check of
+external proxy semantics. Do not send these fixtures to live providers.
+
 ### Full request size by agent
 
 Run `python3 eval/research/agent_replay_scorecard.py compare --suite holdout --wire tokenfold.json headroom.json`

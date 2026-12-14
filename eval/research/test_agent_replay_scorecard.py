@@ -47,6 +47,32 @@ class ReplayScorecard(unittest.TestCase):
                 self.assertTrue(static)
                 self.assertIsNot(prior, False)
 
+    def test_managed_holdout_checks_every_forwarded_byte_not_just_prefixes(self):
+        for case in replay.load_cases("holdout"):
+            body = case["turns"][-1]
+            variants = list(replay.holdout_outputs(case["id"], body))
+            self.assertEqual(len(set(variants)), 4 if case["id"].endswith("-structured") else 1)
+            row = {"case": case["id"], "route": case["route"], "turn": 1,
+                   "input_sha256": replay.digest(body), "input_bytes": len(body),
+                   "response_ok": True, "static_prefix_equal": True,
+                   "prior_prefix_equal": None, "loopback_ms": 1.0}
+            report = replay.make_report("tokenfold", "a" * 40, "b" * 64, [row], "managed_tokenfold")
+            cases = [dict(case, turns=[body])]
+            for wire in variants:
+                row.update(forwarded_sha256=replay.digest(wire), forwarded_bytes=len(wire))
+                replay.validate_report(report, cases)
+            # A same-size mutation in the latest output is invisible to both prefix guards.
+            marker = {"claude-structured": b"needs-review", "codex-structured": b"retry",
+                      "claude-logs": b"linker", "codex-search": b"lookup_fixture_boundary"}[case["id"]]
+            pos = wire.rindex(marker)
+            changed = wire[:pos] + b"X" + wire[pos + 1:]
+            row["forwarded_sha256"] = replay.digest(changed)
+            with self.assertRaisesRegex(ValueError, "managed holdout"):
+                replay.validate_report(report, cases)
+            report["setup"] = "isolated_external"
+            report["implementation"] = "headroom"
+            replay.validate_report(report, cases)
+
     def test_comparison_fails_closed_on_tampered_inputs_and_unsuccessful_replay(self):
         cases = replay.load_cases()
         rows = []
