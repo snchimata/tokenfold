@@ -539,6 +539,43 @@ fn json_parts(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 #[cfg(feature = "tiktoken")]
+fn shared_edge(
+    before: &[u8],
+    after: &[u8],
+    from_end: bool,
+    expired: &mut (impl FnMut() -> bool + ?Sized),
+) -> Option<usize> {
+    // Compare whole unchanged blocks between deadline checks. Only the block
+    // containing the edit needs a byte-by-byte search.
+    let limit = before.len().min(after.len());
+    for offset in (0..limit).step_by(4096) {
+        if expired() {
+            return None;
+        }
+        let end = (offset + 4096).min(limit);
+        let range = |len: usize| {
+            if from_end {
+                len - end..len - offset
+            } else {
+                offset..end
+            }
+        };
+        let a = &before[range(before.len())];
+        let b = &after[range(after.len())];
+        if a != b {
+            let pairs = a.iter().zip(b);
+            let matched = if from_end {
+                pairs.rev().take_while(|(x, y)| x == y).count()
+            } else {
+                pairs.take_while(|(x, y)| x == y).count()
+            };
+            return Some(offset + matched);
+        }
+    }
+    Some(limit)
+}
+
+#[cfg(feature = "tiktoken")]
 fn replacement_middles<'a>(
     before: &'a [u8],
     after: &'a [u8],
@@ -548,21 +585,14 @@ fn replacement_middles<'a>(
         return None;
     }
     // Both bytes on each cut must be common, not just the byte on the unchanged side.
-    let prefix = scan_until(before.iter().zip(after), |(a, b)| a != b, expired)?;
+    let prefix = shared_edge(before, after, false, expired)?;
     let start = prefix.saturating_sub(1)
         - scan_until(
             (1..prefix).rev(),
             |i| exact_split(before[i - 1], before[i]),
             expired,
         )?;
-    let suffix = scan_until(
-        before[prefix..]
-            .iter()
-            .rev()
-            .zip(after[prefix..].iter().rev()),
-        |(a, b)| a != b,
-        expired,
-    )?;
+    let suffix = shared_edge(&before[prefix..], &after[prefix..], true, expired)?;
     let tail = suffix.saturating_sub(1)
         - scan_until(
             (1..suffix).rev(),
@@ -754,6 +784,31 @@ mod tests {
                 );
                 assert!(cache.is_empty());
             }
+        }
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    fn shared_edges_preserve_offsets_and_deadline_checks() {
+        let a = vec![b'x'; 8200];
+        for from_end in [false, true] {
+            for n in [0, 1, 4095, 4096, 4097, 8192, 8199] {
+                let mut b = vec![b'x'; 8205];
+                b[if from_end { 8204 - n } else { n }] = b'y';
+                assert_eq!(shared_edge(&a, &b, from_end, &mut || false), Some(n));
+            }
+            assert_eq!(
+                shared_edge(&a, &a[..4097], from_end, &mut || false),
+                Some(4097)
+            );
+            let mut checks = 0;
+            assert_eq!(
+                shared_edge(&a, &a, from_end, &mut || {
+                    checks += 1;
+                    checks == 2
+                }),
+                None
+            );
         }
     }
 
