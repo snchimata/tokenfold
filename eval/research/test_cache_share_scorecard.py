@@ -1,0 +1,124 @@
+"""Synthetic usage only. A live_provider label exercises validation, not provenance."""
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+from io import StringIO
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import cache_share_scorecard as cache
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def fixture():
+    def arm(provider, case, name):
+        session = digest(f"{provider}-{case}-{name}")
+        reads = 100 if name == "direct" else 96
+        turns = []
+        for i, cached in enumerate((0, reads)):
+            turn = dict(input_sha256=digest(f"{case}-{i}"), prefix_sha256=digest(session),
+                        response_ok=True, prompt_tokens=100, cache_read_tokens=cached)
+            if provider == "anthropic":
+                turn.update(prompt_tokens=0, cache_write_tokens=100 - cached)
+            turns.append(turn)
+        return dict(source="live_provider", session_sha256=session, agent="fixture",
+                    agent_version="1.0", model=provider, turns=turns)
+
+    return dict(schema="tokenfold.cache-share.v1", revision="a" * 40, proxy_sha256="b" * 64,
+                providers={p: [{k: arm(p, i, k) for k in ("direct", "proxy")} for i in range(5)]
+                           for p in ("anthropic", "openai")})
+
+
+class CacheShare(unittest.TestCase):
+    def test_exact_boundary_and_provider_accounting(self):
+        for result in cache.score(fixture())["providers"].values():
+            self.assertEqual(result["direct"], {"cache_read_tokens": 500, "input_tokens": 1000})
+            self.assertEqual(result["proxy_share"], 0.48)
+            self.assertEqual(result["delta_pp"], -2)
+            self.assertEqual(result["status"], "pass")
+
+    def test_weighted_per_provider_not_per_pair_or_rounded(self):
+        data = fixture()
+        data["providers"]["openai"][0]["proxy"]["turns"][0]["prompt_tokens"] += 1
+        results = cache.score(data)["providers"]
+        self.assertEqual(results["anthropic"]["status"], "pass")
+        self.assertEqual(results["openai"]["proxy_share"], 480 / 1001)
+        self.assertEqual(results["openai"]["status"], "fail")
+
+    def test_baseline_first_turn_reads_alone_are_inconclusive(self):
+        data = fixture()
+        for pair in data["providers"]["openai"]:
+            pair["direct"]["turns"].reverse()
+            pair["proxy"]["turns"].reverse()
+        self.assertEqual(cache.score(data)["providers"]["openai"]["status"], "inconclusive")
+
+    def test_distinct_sessions_cannot_replay_one_workload_five_times(self):
+        data = fixture()
+        first, second = data["providers"]["anthropic"][:2]
+        for arm in ("direct", "proxy"):
+            second[arm]["turns"] = first[arm]["turns"]
+        with self.assertRaisesRegex(ValueError, "reused workload"):
+            cache.score(data)
+
+    def test_invalid_turns(self):
+        for changes in ({"prompt_tokens": 0}, {"cache_read_tokens": 101},
+                        {"cache_read_tokens": -1}, {"cache_read_tokens": True},
+                        {"cache_read_tokens": None}, {"cache_read_tokens": 1.5},
+                        {"cache_write_tokens": 0}, {"response_ok": False},
+                        {"prefix_sha256": digest("")}, {"prefix_sha256": digest("changed")},
+                        {"input_sha256": digest("changed")}, {"body": "private"}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                data = fixture()
+                data["providers"]["openai"][0]["proxy"]["turns"][1].update(changes)
+                cache.score(data)
+        data = fixture()
+        del data["providers"]["anthropic"][0]["proxy"]["turns"][0]["cache_write_tokens"]
+        with self.assertRaises(ValueError):
+            cache.score(data)
+
+    def test_incomplete_or_mismatched_evidence(self):
+        for mutate in (
+            lambda data: data.pop("openai"),
+            lambda data: data["anthropic"].pop(),
+            lambda data: data["openai"].append(data["openai"][0]),
+            lambda data: data["openai"].__setitem__(1, data["openai"][0]),
+            lambda data: data["openai"][0]["direct"].update(source="loopback"),
+            lambda data: data["openai"][0]["proxy"].update(model="different"),
+            lambda data: data["openai"][1]["direct"].update(agent_version="2.0"),
+            lambda data: data["openai"][0]["proxy"]["turns"].pop(),
+            lambda data: data["openai"][0]["proxy"]["turns"].reverse(),
+        ):
+            with self.subTest(mutate=mutate), self.assertRaises(ValueError):
+                data = fixture()
+                mutate(data["providers"])
+                cache.score(data)
+
+    def test_command_exit_codes_and_no_input_echo(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "usage.json"
+            data = fixture()
+            with redirect_stdout(StringIO()) as out:
+                path.write_text(json.dumps(data))
+                self.assertEqual(cache.main([str(path)]), 0)
+                self.assertEqual(json.loads(out.getvalue())["report_sha256"],
+                                 hashlib.sha256(path.read_bytes()).hexdigest())
+                data["providers"]["openai"][1]["proxy"]["turns"][1]["cache_read_tokens"] = 0
+                path.write_text(json.dumps(data))
+                self.assertEqual(cache.main([str(path)]), 1)
+            self.assertNotIn("fixture", out.getvalue())
+            text = json.dumps(data)
+            for invalid in (text.replace('{"source":', '{"source":"private","source":', 1),
+                            text + " " * cache.MAX_BYTES, text.replace("live_provider", "private")):
+                path.write_text(invalid)
+                with redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit) as result:
+                    cache.main([str(path)])
+                self.assertEqual(result.exception.code, 2)
+                self.assertNotIn("private", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

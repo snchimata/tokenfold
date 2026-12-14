@@ -770,6 +770,7 @@ jobs:
       - run: python eval/test_baseline_cli.py
       - run: python eval/test_paired_runner.py
       - run: python eval/research/test_agent_replay_scorecard.py
+      - run: python eval/research/test_cache_share_scorecard.py
       - run: python eval/test_audit_quality_sample.py
       - run: python eval/run_baselines.py --gate
       - run: python eval/audit_quality_sample.py --check

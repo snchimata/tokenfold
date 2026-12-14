@@ -181,3 +181,42 @@ is not the historical generic JSON benchmark above.
 ```sh
 python3 eval/research/test_agent_replay_scorecard.py
 ```
+
+## Paired provider cache share (offline scoring only)
+
+```sh
+python3 eval/research/cache_share_scorecard.py /private/path/to/paired-usage.json
+python3 eval/research/test_cache_share_scorecard.py
+```
+
+This reads an existing, sanitized usage report, not a prompt capture. It does not
+run an agent, contact a provider, or authenticate the report. A passing score
+is not proof of a live run. Independently verify the source receipts, named
+agent versions, candidate hashes, and unmodified provider counters. Do not
+mix in loopback, estimated or synthetic usage. The test fixture is synthetic.
+
+Use exactly these fields (see `fixture()` in the test for a complete example):
+
+- Root: `schema` = `tokenfold.cache-share.v1`, `revision` (40 lowercase hex),
+  `proxy_sha256` and `providers`. All SHA-256 fields are 64 lowercase hex.
+- `providers`: `anthropic` and `openai`, each with five distinct preselected
+  workload pairs. Each pair has one `direct` and one `proxy` session. Keep
+  settings fixed, counterbalance run order and isolate cache namespaces so
+  one arm cannot warm the other.
+- Session: `source` = `live_provider`, unique `session_sha256`, `agent`,
+  `agent_version`, `model` (fixed strings per provider), and `turns` (at
+  least two). Include the cold turn and all subsequent turns in order.
+- Turn: `input_sha256` of the same pre-routing workload in both arms,
+  `prefix_sha256` of the predeclared stable bytes actually sent upstream
+  (constant within the session), `response_ok` = true, and the following
+  integer counters. Never substitute zero for missing usage. Use the final
+  provider observation once per turn, not intermediate stream snapshots.
+  - OpenAI: `prompt_tokens` is total input including `cache_read_tokens`.
+  - Anthropic: `prompt_tokens` is uncached input; also supply
+    `cache_read_tokens` and `cache_write_tokens` (all creation tiers combined).
+
+For each provider and arm, divide total reads by total input, including
+Anthropic writes and reads. Shares are fractions; `delta_pp` is proxy minus
+direct in percentage points. Exit 0 requires both unrounded differences to
+be at least −2 points. Exit 1 means a miss or an inconclusive baseline (no
+direct reads after the first turns); exit 2 means invalid input.
