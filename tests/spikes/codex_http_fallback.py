@@ -194,11 +194,24 @@ def offers_retrieve(tools):
     return False
 
 
+def check_resume_prefix(first, resumed):
+    original = json.loads(first)
+    current = json.loads(resumed)
+    # Locate the actual first input array, then compare bytes, not reserialized objects.
+    history = b'"input":' + json.dumps(original["input"], ensure_ascii=False, separators=(",", ":")).encode()
+    assert original["input"] and first.count(history) == 1, "cannot locate the original Codex history"
+    prefix = first[:first.index(history) + len(history) - 1]
+    assert resumed.startswith(prefix + b","), "Codex changed the pre-resume wire prefix"
+    assert original["prompt_cache_key"] and original["prompt_cache_key"] == current["prompt_cache_key"], "cache key drift"
+    assert original["tools"] == current["tools"], "tool catalog drift"
+
+
 def probe(codex, tokenfold, launcher=False, interactive=False, mcp=False):
     launch_args = [str(tokenfold), "launch", "codex", *(["--mcp"] if mcp else [])]
     prompts = ["review", PROMPTS[1]] if launcher else PROMPTS
     events = []
     received_prompts = []
+    launcher_requests = []
     retrieve_offers = []
     searches = set()
     thread_ids = []
@@ -238,7 +251,10 @@ def probe(codex, tokenfold, launcher=False, interactive=False, mcp=False):
             if not 0 < size <= 1024 * 1024:
                 self.reply(400)
                 return
-            body = json.loads(self.rfile.read(size))
+            raw = self.rfile.read(size)
+            body = json.loads(raw)
+            if launcher and not interactive:
+                launcher_requests.append(raw)
             texts = (part.get("text") for item in body["input"] if item.get("role") == "user"
                      for part in item.get("content", []) if part.get("type") == "input_text")
             received_prompts.append(tuple(prompts.index(text) for text in texts if text in prompts))
@@ -372,6 +388,9 @@ def probe(codex, tokenfold, launcher=False, interactive=False, mcp=False):
                 assert ANSWER in result.stdout, result.stdout[-2500:]
                 assert tuple(range(i + 1)) in received_prompts[before_prompts:], received_prompts
                 if launcher:
+                    if i and not interactive:
+                        # Compare the first POST of each launch, before any deferred tool lookup.
+                        check_resume_prefix(launcher_requests[0], launcher_requests[before_prompts])
                     assert any(retrieve_offers[before_prompts:]) == mcp, (
                         f"unexpected Tokenfold retrieval tool availability on turn {i + 1} (mcp={mcp})"
                     )
@@ -425,6 +444,7 @@ def probe(codex, tokenfold, launcher=False, interactive=False, mcp=False):
         assert transport[0] == "websocket", transport
     print(json.dumps({"provider": "openai", "proxy": bool(tokenfold), "launcher": launcher, "interactive": interactive, "upstream": transport,
                       **({"mcp_retrieve_offered": True} if mcp else {}),
+                      **({"resume_prefix_verified": True} if launcher and not interactive else {}),
                       "blocked_other_connects": events.count("denied_connect"), "resumed": True, "completed": True}))
 
 

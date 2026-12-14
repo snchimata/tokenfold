@@ -56,7 +56,9 @@ python -B tests/spikes/claude_compaction_loopback.py --claude /path/to/claude --
 The probe uses disposable homes, a deterministic local MCP tool, and a synthetic
 loopback provider. It compares direct Claude Code with `tokenfold launch claude`
 and a provider-only proxy. Both proxy runs must forward smaller requests and
-receive the same provider input count. The probe checks adjacent inputs:
+receive the same provider input count. The tool result must preserve all 120
+JSON rows. In sessions without compaction, all three later turns must retain
+the exact message-array prefix through that result. The probe checks adjacent inputs:
 one below the trigger where neither client compacts, and one at the trigger
 where the direct and uncompressed clients compact on the same turn at the same
 `pre_tokens`. Provider-only mode must not compact in the latter case. This verifies the client's
@@ -81,7 +83,11 @@ checks a local 426 on each owned proxy. Both modes resume the same stored thread
 with ordered user messages intact and retain the `openai` provider on disk.
 Add `--launcher` with `--tokenfold` to exercise the real API-key `exec` launcher
 and its default stateless proxy. The probe checks unchanged scratch auth/config,
-no registered run, and closed ports. On Windows, add `--interactive` to test
+no registered run, and closed ports. For noninteractive launches it also checks
+that the first resumed POST preserves the original wire bytes through the last
+prior input item, the prompt cache key and the tool catalog. This does not
+measure provider cache hits or require identical per-request metadata.
+On Windows, add `--interactive` to test
 stock Codex and `resume --last` in a pseudoterminal. This optional spike needs
 `pywinpty==3.1.2` in the test Python environment; it is not a Tokenfold
 dependency. It uses a disposable native API-key login and checks that the

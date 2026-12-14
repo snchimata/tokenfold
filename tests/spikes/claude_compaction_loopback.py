@@ -19,6 +19,10 @@ FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "agent-replay" / "c
 WINDOWS = os.name == "nt"
 
 
+def fixture_rows():
+    return [{"name": f"fixture-{i:04}", "status": "complete", "check": "fixture constant", "value": i} for i in range(120)]
+
+
 def mcp_fixture():
     for line in sys.stdin:
         msg = json.loads(line)
@@ -37,8 +41,7 @@ def mcp_fixture():
                 "inputSchema": {"type": "object", "properties": {}},
             }]}
         elif method == "tools/call" and msg["params"]["name"] == "emit":
-            rows = [{"name": f"fixture-{i:04}", "status": "complete", "check": "fixture constant", "value": i} for i in range(120)]
-            result = {"content": [{"type": "text", "text": json.dumps(rows, indent=10)}]}
+            result = {"content": [{"type": "text", "text": json.dumps(fixture_rows(), indent=10)}]}
         else:
             result = {}
         print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
@@ -88,6 +91,7 @@ def stop_tree(child):
 
 def run(claude, tokenfold, fixture, mode, reference=None):
     exchanges = set()
+    tool_requests = []
     compact_at = []
     turn = 0
     serial = 0
@@ -132,6 +136,8 @@ def run(claude, tokenfold, fixture, mode, reference=None):
                     # The fake provider models the byte-estimator savings, not a live tokenizer.
                     reported -= (reference + 3) // 4 - (len(wire) + 3) // 4
                 exchanges.add((len(wire), reported))
+            if tool_result or turn:
+                tool_requests.append((turn, wire))
             usage = {
                 "input_tokens": reported,
                 "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
@@ -255,6 +261,18 @@ def run(claude, tokenfold, fixture, mode, reference=None):
         if WINDOWS:
             time.sleep(.4)
     assert len(exchanges) == 1, (mode, exchanges)
+    first = tool_requests[0][1]
+    history = json.loads(first)["messages"]
+    block, = (part for part in history[-1]["content"] if part.get("type") == "tool_result")
+    text, = block["content"]
+    assert json.loads(text["text"]) == fixture_rows()
+    if not compact_at:
+        # Pin through the tool result, not the moving cache boundary on later prompts.
+        prefix = b'"messages":' + json.dumps(history, ensure_ascii=False, separators=(",", ":")).encode()[:-1]
+        assert prefix + b"]" in first
+        assert [index for index, _ in tool_requests] == [0, 1, 2, 3]
+        for index, wire in tool_requests[1:]:
+            assert prefix + b"," in wire, (mode, index, "tool prefix changed")
     size, reported = exchanges.pop()
     return {"request_bytes": size, "provider_input": reported, "compactions": compact_at}
 
