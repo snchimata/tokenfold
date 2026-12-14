@@ -345,12 +345,51 @@ pub(crate) fn is_git_status_input(input: &CompressionInput) -> bool {
         && !is_diff(&input.bytes)
 }
 
+// Dense numeric arrays spend most of detection dispatching one visitor per scalar.
+// Only accept bounded decimal literals here; everything else goes through JsonShape.
+fn simple_numeric_array(text: &str) -> bool {
+    let [b'[', body @ .., b']'] = text.trim_end_matches([' ', '\t', '\r', '\n']).as_bytes() else {
+        return false;
+    };
+    let mut rest = body;
+    loop {
+        if let [b'-', tail @ ..] = rest {
+            rest = tail;
+        }
+        let start = rest;
+        while let [b'0'..=b'9', tail @ ..] = rest {
+            rest = tail;
+        }
+        let digits = start.len() - rest.len();
+        if digits == 0 || digits > 18 || (digits > 1 && start[0] == b'0') {
+            return false;
+        }
+        if let [b'.', tail @ ..] = rest {
+            rest = tail;
+            while let [b'0'..=b'9', tail @ ..] = rest {
+                rest = tail;
+            }
+            if rest.len() == tail.len() || start.len() - rest.len() > 19 {
+                return false;
+            }
+        }
+        match rest {
+            [] => return true,
+            [b',', tail @ ..] => rest = tail,
+            _ => return false,
+        }
+    }
+}
+
 fn classify(bytes: &[u8]) -> (ContentKind, InputFormat) {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return diff_or_binary(bytes);
     };
     if bytes.contains(&0) {
         return diff_or_binary(bytes);
+    }
+    if text.starts_with('[') && simple_numeric_array(text) {
+        return (ContentKind::Json, InputFormat::Json);
     }
     if text.trim_ascii_start().starts_with(['{', '['])
         && let Ok(shape) = serde_json::from_slice::<JsonShape>(bytes)
@@ -1007,6 +1046,25 @@ fn config_start<'a>(first: &str, mut rest: impl Iterator<Item = &'a str>) -> boo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn numeric_shortcut_only_accepts_valid_json_arrays() {
+        for s in ["[0,-1,0.3,-0.4]", "[123456789012345678]\r\n", "[1,2,3] "] {
+            assert!(simple_numeric_array(s));
+            assert!(serde_json::from_str::<JsonShape>(s).is_ok());
+            assert_eq!(detect(s.as_bytes()), ContentKind::Json);
+        }
+        for s in [
+            "[]", "[01]", "[1,]", "[,1]", "[1,,2]", "[-]", "[.1]", "[0.]", "[+1]", "[--1]",
+            "[1e999]", "[1]\x0c", "[1]x", "[1.2.3]",
+        ] {
+            assert!(!simple_numeric_array(s), "{s}");
+        }
+        for s in ["[1e3]", "[1, 2]", "[1234567890123456789]", "[[1]]"] {
+            assert!(!simple_numeric_array(s));
+            assert_eq!(detect(s.as_bytes()), ContentKind::Json);
+        }
+    }
+
     #[test]
     fn checked_workflow_screening_polls_inside_raw_bytes_and_tag_names() {
         let mut late = vec![b'x'; 128 * 1024];
