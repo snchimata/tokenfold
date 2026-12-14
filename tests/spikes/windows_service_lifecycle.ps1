@@ -64,6 +64,11 @@ function Show-Registration {
     Write-Host (@{
         principalName = $d.Principal.UserId -ceq $account
         triggerName = $trigger.UserId -ceq $account
+        xmlUsers = @([regex]::Matches($d.XmlText, '<UserId>([^<]+)</UserId>') | ForEach-Object {
+            $value = $_.Groups[1].Value
+            if ($value -ceq $sid) { 'sid' } elseif ($value -ceq $account) { 'account' }
+            elseif ($value -ieq $account) { 'case' } else { 'other' }
+        })
         xmlSids = [regex]::Matches($d.XmlText, "<UserId>$sid</UserId>").Count
         descriptor = $d.RegistrationInfo.SecurityDescriptor -ceq $expected
         descriptorOwner = $task.GetSecurityDescriptor(5) -ceq $expected

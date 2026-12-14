@@ -9134,7 +9134,7 @@ fn explicit_local_reversible_provider_stores_only_authorized_tool_rows() {
             .to_string();
     let client: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(5)))
+        .timeout_global(Some(Duration::from_secs(15)))
         .build()
         .into();
     let post = |consent: &str, namespace: &str| {

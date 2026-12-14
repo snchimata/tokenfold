@@ -75,7 +75,8 @@ try {
         ($generation -cnotmatch '\A[0-9a-f]{32}\z' -and ($generation -or $op -cne 'inspect')) -or
         $cli -notmatch '\A[A-Za-z]:\\[^%"\x00-\x1f]+\.exe\z' -or
         !$cli.Equals([IO.Path]::GetFullPath($cli))) { throw }
-    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $sid = $identity.User.Value
     if ($op -cin 'validate','create','start') { Assert-ActionPath }
     $name = 'Tokenfold-Proxy-' + $sid
     $path = '\' + $name
@@ -102,13 +103,16 @@ try {
     $def.Settings.DisallowStartIfOnBatteries = $false
     $def.Settings.StopIfGoingOnBatteries = $false
     $trigger = $def.Triggers.Create(9) # TASK_TRIGGER_LOGON
-    $trigger.UserId = $sid
+    # Scheduler serializes the logon trigger as the current account, not its SID.
+    $trigger.UserId = $identity.Name
     $def.Actions.Context = 'User'
     $action = $def.Actions.Create(0) # TASK_ACTION_EXEC
     $action.Path = $cli
     $action.WorkingDirectory = [IO.Path]::GetDirectoryName($cli)
     $action.Arguments = 'service-supervisor ' + $generation
     $expected = $def.XmlText
+    # Keep registration bound to the SID, even if the account is renamed.
+    $trigger.UserId = $sid
 
     if ($op -cin 'validate','create') {
         # TASK_VALIDATE_ONLY, never combined with a registration flag.
