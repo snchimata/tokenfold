@@ -56,6 +56,17 @@ class CacheShare(unittest.TestCase):
             pair["proxy"]["turns"].reverse()
         self.assertEqual(cache.score(data)["providers"]["openai"]["status"], "inconclusive")
 
+    def test_cold_proxy_reads_cannot_mask_missing_warm_hits(self):
+        data = fixture()
+        for pair in data["providers"]["openai"]:
+            cold, warm = pair["proxy"]["turns"]
+            cold["cache_read_tokens"], warm["cache_read_tokens"] = 96, 0
+        result = cache.score(data)["providers"]["openai"]
+        self.assertEqual(result["delta_pp"], -2)
+        self.assertEqual(result["status"], "inconclusive")
+        cold["cache_read_tokens"] -= 1
+        self.assertEqual(cache.score(data)["providers"]["openai"]["status"], "fail")
+
     def test_distinct_sessions_cannot_replay_one_workload_five_times(self):
         data = fixture()
         first, second = data["providers"]["anthropic"][:2]

@@ -71,11 +71,11 @@ def score_provider(provider, pairs, seen):
     cases = set()
     identity = None
     totals = {arm: {"cache_read_tokens": 0, "input_tokens": 0} for arm in ARMS}
-    baseline_warm_reads = 0
+    baseline_warm_reads = proxy_warm_reads = 0
     for pair in pairs:
         fields(pair, ARMS)
         agent, inputs, direct, warm = session(provider, pair["direct"], seen)
-        other, paired, proxy, _ = session(provider, pair["proxy"], seen)
+        other, paired, proxy, proxy_warm = session(provider, pair["proxy"], seen)
         if identity is None:
             identity = agent
         require(identity == agent == other, "agent, version or model mismatch")
@@ -83,13 +83,14 @@ def score_provider(provider, pairs, seen):
         require(inputs not in cases, "reused workload")
         cases.add(inputs)
         baseline_warm_reads += warm
+        proxy_warm_reads += proxy_warm
         for arm, usage in zip(ARMS, (direct, proxy)):
             for name, count in usage.items():
                 totals[arm][name] += count
     direct, proxy = (Fraction(totals[a]["cache_read_tokens"], totals[a]["input_tokens"]) for a in ARMS)
     delta = 100 * (proxy - direct)
     status = "pass" if delta >= -2 else "fail"
-    if not baseline_warm_reads:
+    if not baseline_warm_reads or (status == "pass" and not proxy_warm_reads):
         status = "inconclusive"
     return {**totals, "pairs": len(pairs), "direct_share": float(direct), "proxy_share": float(proxy),
             "delta_pp": float(delta), "baseline_warm_reads": baseline_warm_reads, "status": status}
