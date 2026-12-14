@@ -14362,10 +14362,11 @@ fn anthropic_tool_compression_keeps_an_adjacent_signed_thinking_block_exact() {
     ]}}"#
     );
     let (upstream, received) = spawn_echo_upstream();
+    // Exercise signed-block fidelity, not optional deadline fallback on busy runners.
     let proxy = ProxyProcess::start_with_env(
         &format!("http://{upstream}"),
         &[],
-        &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
+        &[("TOKENFOLD_POLICY_DEADLINE_MS", "10000")],
     );
     let reply = ureq::post(proxy.url("/v1/messages"))
         .header("Content-Type", "application/json")
@@ -14375,7 +14376,8 @@ fn anthropic_tool_compression_keeps_an_adjacent_signed_thinking_block_exact() {
     let forwarded = received.lock().unwrap();
     assert!(
         forwarded.len() < wire.len(),
-        "eligible tool result should still shrink"
+        "eligible tool result should still shrink: {}",
+        proxy.stderr_snapshot()
     );
     assert!(std::str::from_utf8(&forwarded).unwrap().contains(THINKING));
 }

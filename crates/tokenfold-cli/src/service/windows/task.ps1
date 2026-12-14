@@ -62,7 +62,7 @@ function Confirm-State($target, $previous) {
         $current = (Read-Snapshot).State
         if ($current -ceq $target) { return $target }
         if ($current -cne $previous) { throw }
-        Start-Sleep -Milliseconds 100
+        [Threading.Thread]::Sleep(100)
     } while ($timer.ElapsedMilliseconds -lt 4000)
     throw
 }
@@ -80,7 +80,8 @@ try {
     $name = 'Tokenfold-Proxy-' + $sid
     $path = '\' + $name
     $security = 'O:' + $sid + 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')'
-    $scheduler = New-Object -ComObject Schedule.Service
+    # Avoid loading the Utility module in the isolated shell.
+    $scheduler = [Activator]::CreateInstance([Type]::GetTypeFromProgID('Schedule.Service', $true))
     $scheduler.Connect()
     $folder = $scheduler.GetFolder('\')
     # Without a manifest only absence is acceptable. No definition to compare.
