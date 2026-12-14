@@ -218,20 +218,11 @@ fn scheduler(op: &str, cli: &Path, generation: &str) -> Result<State, TokenFoldE
     let system = folder(&FOLDERID_System)?;
     let root = system.parent().ok_or_else(|| problem(MANAGER))?;
     let ps = system.join(r"WindowsPowerShell\v1.0");
-    let local = folder(&FOLDERID_LocalAppData)?;
-    let temp = local.join("Temp");
     let mut child = Command::new(ps.join("powershell.exe"))
         .current_dir(&system)
         .env_clear()
         .env("SystemRoot", root)
         .env("WINDIR", root)
-        // Supply shell paths from Windows, never from the caller's environment.
-        .env("USERPROFILE", folder(&FOLDERID_Profile)?)
-        .env("LOCALAPPDATA", &local)
-        .env("TEMP", &temp)
-        .env("TMP", &temp)
-        .env("ProgramFiles", folder(&FOLDERID_ProgramFiles)?)
-        .env("ComSpec", system.join("cmd.exe"))
         .env("PATH", &system)
         .env("PSModulePath", ps.join("Modules"))
         .env("TF_OPERATION", op)

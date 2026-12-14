@@ -46,28 +46,40 @@ jobs:
           # No registration. Only fixed stage markers are logged, never shell diagnostics.
           script = r"""
           $ErrorActionPreference = 'Stop'
-          [Console]::WriteLine('ready')
+          [Console]::WriteLine('ready:' + [DateTime]::UtcNow.Ticks)
           $scheduler = New-Object -ComObject Schedule.Service
-          [Console]::WriteLine('created')
+          [Console]::WriteLine('created:' + [DateTime]::UtcNow.Ticks)
           $scheduler.Connect()
-          [Console]::WriteLine('connected')
+          [Console]::WriteLine('connected:' + [DateTime]::UtcNow.Ticks)
           $null = $scheduler.GetFolder('\')
-          [Console]::WriteLine('folder')
+          [Console]::WriteLine('folder:' + [DateTime]::UtcNow.Ticks)
           """
-          paths = ("USERPROFILE", "LOCALAPPDATA", "TEMP", "TMP", "ProgramFiles", "ComSpec")
-          for label, keys in (("paths", paths), ("temp", ("TEMP", "TMP")),
-                              ("system", ("SystemDrive", "COMPUTERNAME", "OS", "PROCESSOR_ARCHITECTURE")),
-                              ("combined", paths + ("SystemDrive", "COMPUTERNAME", "OS", "PROCESSOR_ARCHITECTURE", "APPDATA", "ProgramData"))):
-              child = dict(env, **{key: os.environ[key] for key in keys})
-              start = time.monotonic()
+          # Isolate shell startup from COM. Only use these comparisons on the disposable runner.
+          windows = {k: os.environ[k] for k in (
+              "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "ProgramFiles",
+              "ComSpec", "SystemDrive", "COMPUTERNAME", "OS", "PROCESSOR_ARCHITECTURE",
+              "ProgramData", "ALLUSERSPROFILE", "PUBLIC", "USERNAME", "USERDOMAIN",
+              "HOMEDRIVE", "HOMEPATH", "NUMBER_OF_PROCESSORS") if k in os.environ}
+          for label, child in (
+              ("isolated", env),
+              ("console", env),
+              ("shell-dir", env),
+              ("module-default", {k:v for k,v in env.items() if k != "PSModulePath"}),
+              ("windows", dict(env, **windows)),
+              ("local-only", env)):
+              start = time.time()
               try:
+                  payload = script if label != "local-only" else script.split("$scheduler =")[0]
                   result = subprocess.run([ps / "powershell.exe", "-NoLogo", "-NoProfile",
-                      "-NonInteractive", "-Command", script], cwd=system, env=child,
-                      creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
-                      capture_output=True, timeout=45)
+                      "-NonInteractive", "-Command", payload], cwd=ps if label == "shell-dir" else system, env=child,
+                      creationflags=0 if label == "console" else subprocess.CREATE_NO_WINDOW,
+                      stdin=subprocess.DEVNULL, capture_output=True, timeout=45)
                   output, status = result.stdout, result.returncode
               except subprocess.TimeoutExpired as error:
                   output, status = error.stdout or b"", "timeout"
-              stages = [s for s in ("ready", "created", "connected", "folder")
-                        if s.encode() in output.splitlines()]
-              print(label, status, round(time.monotonic() - start, 2), stages)
+              stages = {}
+              for line in output.splitlines():
+                  name, _, ticks = line.partition(b":")
+                  if name in (b"ready", b"created", b"connected", b"folder") and ticks.isdigit():
+                      stages[name.decode()] = round(int(ticks) / 1e7 - 62135596800 - start, 3)
+              print(label, status, round(time.time() - start, 3), stages)
