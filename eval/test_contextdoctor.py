@@ -475,6 +475,24 @@ class Reporting(Contracts):
         self.assertFalse(r["quality_gate"])
         self.assertIn("quality_uncertainty_crosses_boundary", r["claim_blockers"])
 
+    def test_applied_native_claim_requires_lossless_compression_receipt(self):
+        valid = {"schema_version": "2.2", "status": "compressed", "fidelity": "lossless", "percent": 31.5}
+        for receipt in (None, b"", b"{}", encode({**valid, "status": "passthrough"}),
+                        encode({**valid, "fidelity": None}), encode({**valid, "fidelity": "lossy"}),
+                        encode({**valid, "bypass": {}}), encode({**valid, "pruning": {"removed": 1}}),
+                        encode({**valid, "retrieval": {"count": 1}}), encode(valid)):
+            with self.subTest(receipt=receipt):
+                m, ep, ev = save_case(self.root, [(True, True)])
+                m["analysis"]["mode"] = "claim"
+                m["arms"]["candidate"]["transformation"] = "tokenfold"
+                if receipt is not None:
+                    (self.root / "transform.json").write_bytes(receipt)
+                    m["bindings"]["artifacts"][digest(receipt)] = "transform.json"
+                    ep[1]["treatment"]["receipt_hash"] = digest(receipt)
+                rebind(self.root, m, ep, ev)
+                self.assertEqual("unverified_native_treatment" in self.report()["claim_blockers"],
+                                 receipt != encode(valid))
+
     def test_quality_gate_requires_qualifying_evidence_even_when_bounds_pass(self):
         # Fabricated evidence and permissive bounds exercise the gate, not model quality.
         for blocker in ("not_held_out", "diagnostic_only", "inadequate_sample", "duplicate_task_inputs", "no_applied_treatment",
@@ -536,6 +554,17 @@ class Reporting(Contracts):
                 self.assertEqual(report["quality_gate"], blocker == "incomplete_cost_evidence")
                 if blocker == "incomplete_cost_evidence":
                     self.assertIn(digest(evidence), report["input_hashes"]["artifacts"])
+                    m["arms"]["candidate"]["transformation"] = "tokenfold"
+                    rebind(self.root, m, ep, ev)
+                    self.assertFalse(self.report()["quality_gate"])
+                    receipt = encode({"schema_version": "2.2", "status": "compressed", "fidelity": "lossless"})
+                    (self.root / "native.json").write_bytes(receipt)
+                    m["bindings"]["artifacts"][digest(receipt)] = "native.json"
+                    for episode in ep:
+                        if episode["arm"] == "candidate":
+                            episode["treatment"]["receipt_hash"] = digest(receipt)
+                    rebind(self.root, m, ep, ev)
+                    self.assertTrue(self.report()["quality_gate"])
                     (self.root / "method.txt").write_bytes(b"changed")
                     with self.assertRaisesRegex(ValueError, "artifact digest mismatch"):
                         self.report()

@@ -274,6 +274,10 @@ The current local executor is deliberately narrow:
   `--format`, `--target-tokens`, `--preset`, `--encoding`. Its canonical digest
   must equal the arm config hash. The real stderr compression receipt (version
   1.0 or additive 2.x) is preserved; bypass is fallback, not successful compression.
+  In claim mode, an applied Tokenfold treatment requires different input and
+  output hashes and a bound compression receipt with explicit lossless fidelity,
+  compressed status and no bypass, pruning or retrieval. Missing or inconsistent
+  evidence blocks the claim; legacy diagnostics remain readable.
   For per-compressor qualification, use an identity baseline and exactly one
   candidate `--compressors` value: `json_minify`, `json_field_fold`, or
   `log_field_fold`. Set an explicit `--format json` for the JSON compressors

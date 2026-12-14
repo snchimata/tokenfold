@@ -283,21 +283,13 @@ def has_column_frame(raw):
 def tokenfold_transform(container, argv, source, seconds, limit):
     compressor = validate_tokenfold_argv(argv)
     payload, receipt_bytes = container.invoke(argv, source, seconds, limit, capture_stderr=True)
-    try:
-        receipt = json.loads(receipt_bytes, object_pairs_hook=cd._pairs, parse_float=str, parse_constant=cd._not_integer)
-    except (json.JSONDecodeError, UnicodeError) as exc:
-        raise cd.ContractError("missing Tokenfold receipt") from exc
-    cd.require(isinstance(receipt, dict), "unsupported Tokenfold receipt")
-    version = receipt.get("schema_version")
-    cd.require(isinstance(version, str) and (version == "1.0" or re.fullmatch(r"2\.[0-9]+", version))
-               and receipt.get("status") in ("compressed", "passthrough"), "unsupported Tokenfold receipt")
-    cd.require(receipt.get("fidelity") in (None, "lossless"), "non-lossless Tokenfold evidence is not supported")
+    receipt = cd.tokenfold_receipt(receipt_bytes)
     cd.require(b'"$tf_ref"' not in payload and not receipt.get("pruning") and not receipt.get("retrieval"), "retrieval-capable execution needs a separately admitted adapter")
     disposition = "fallback" if receipt.get("bypass") else "no_op" if payload == source else "applied"
     cd.require(disposition != "fallback" or payload == source, "fallback did not preserve source")
     if compressor is not None:
         steps = receipt.get("transforms")
-        cd.require(version.startswith("2.") and receipt.get("fidelity") == "lossless" and isinstance(steps, list)
+        cd.require(receipt["schema_version"].startswith("2.") and receipt.get("fidelity") == "lossless" and isinstance(steps, list)
                    and all(isinstance(step, dict) and isinstance(step.get("id"), str) and isinstance(step.get("status"), str)
                            for step in steps), "missing isolated lossless transform evidence")
         cd.require(receipt.get("encoding") is None and receipt.get("output_encoding") in (None, "json", "native"),

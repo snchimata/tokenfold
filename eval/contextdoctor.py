@@ -102,6 +102,32 @@ def parse_json(raw):
         raise ContractError("invalid JSON") from exc
 
 
+def tokenfold_receipt(receipt_bytes):
+    try:
+        receipt = json.loads(receipt_bytes, object_pairs_hook=_pairs, parse_float=str, parse_constant=_not_integer)
+    except (json.JSONDecodeError, UnicodeError, RecursionError) as exc:
+        raise ContractError("missing Tokenfold receipt") from exc
+    require(isinstance(receipt, dict), "unsupported Tokenfold receipt")
+    version = receipt.get("schema_version")
+    require(isinstance(version, str) and (version == "1.0" or re.fullmatch(r"2\.[0-9]+", version))
+            and receipt.get("status") in ("compressed", "passthrough"), "unsupported Tokenfold receipt")
+    require(receipt.get("fidelity") in (None, "lossless"), "non-lossless Tokenfold evidence is not supported")
+    return receipt
+
+
+def verified_native_treatment(treatment, read):
+    if (not treatment["receipt_hash"] or not treatment["input_hash"] or not treatment["output_hash"]
+            or treatment["input_hash"] == treatment["output_hash"]):
+        return False
+    raw = read(treatment["receipt_hash"])
+    try:
+        receipt = tokenfold_receipt(raw)
+    except ContractError:
+        return False
+    return (receipt["status"] == "compressed" and receipt.get("fidelity") == "lossless"
+            and all(receipt.get(key) is None for key in ("bypass", "pruning", "retrieval")))
+
+
 def read_bytes(path):
     require(path.is_file(), "artifact is not a regular file")
     require(path.stat().st_size <= MAX_ARTIFACT_BYTES, "artifact exceeds size limit")
@@ -531,6 +557,11 @@ def _build_report(experiment):
     exposure = {arm: {d: 0 for d in DISPOSITIONS} for arm in ARMS}
     for e in episodes:
         outcome, reasons = episode_outcome(e, m, tasks, experiment["artifacts"])
+        if (m["analysis"]["mode"] == "claim" and m["arms"][e["arm"]]["transformation"] == "tokenfold"
+                and e["treatment"]["disposition"] == "applied"
+                and not verified_native_treatment(e["treatment"], experiment["artifact_reader"])):
+            reasons.append("unverified_native_treatment")
+            outcome = "invalid"
         key = (e["task_id"], e["trial_id"], e["arm"])
         if key not in planned:
             outcome, reasons = "invalid", reasons + ["unscheduled_episode"]
