@@ -109,12 +109,15 @@ try {
     $archive = Join-Path $scratch 'archive.tar'
     try { Expand-ArchiveBounded $bundle $archive }
     catch { throw 'Invalid or oversized release archive.' }
-    $members = @(& tar.exe -tf $archive)
+    # Git Bash tar treats a drive letter in the archive path as a remote host.
+    $tar = Join-Path ([Environment]::SystemDirectory) 'tar.exe'
+    if (![Environment]::Is64BitProcess) { $tar = Join-Path $env:SystemRoot 'Sysnative\tar.exe' }
+    $members = @(& $tar -tf $archive)
     if ($LASTEXITCODE -ne 0 -or $members.Count -ne 2 -or
         'tokenfold.exe' -cnotin $members -or 'tokenfold-proxy.exe' -cnotin $members) {
         throw 'Unexpected release archive members.'
     }
-    $details = @(& tar.exe --numeric-owner -tvf $archive)
+    $details = @(& $tar --numeric-owner -tvf $archive)
     if ($LASTEXITCODE -ne 0 -or $details.Count -ne 2) { throw 'Invalid release archive.' }
     foreach ($entry in $details) {
         $regular = [regex]::Match($entry, '^-[rwxstST-]{9}\s+(?:\d+/\d+|\d+\s+\d+\s+\d+)\s+(\d{1,8})\s')
@@ -124,7 +127,7 @@ try {
     }
     $extracted = Join-Path $scratch 'verified'
     [void][IO.Directory]::CreateDirectory($extracted)
-    & tar.exe -xf $archive --no-same-owner --no-same-permissions -C $extracted -- $binaries
+    & $tar -xf $archive --no-same-owner --no-same-permissions -C $extracted -- $binaries
     if ($LASTEXITCODE -ne 0) { throw 'Could not unpack release archive.' }
     foreach ($binary in $binaries) {
         $file = Get-Item -LiteralPath (Join-Path $extracted $binary) -Force

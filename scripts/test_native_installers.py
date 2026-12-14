@@ -53,6 +53,7 @@ source "$FIXTURE_INSTALLER" "$FIXTURE_INPUT_TAG" "$root"
 
 POWERSHELL_RUNNER = r'''
 $ErrorActionPreference = 'Stop'
+function tar.exe { throw 'Expected Windows system tar, not a shadowed command' }
 function curl.exe {
     if ($args[0] -cne '-q') { throw 'incorrect curl configuration' }
     if ($args[1] -ceq '--version') { "curl $env:FIXTURE_CURL_VERSION test"; $global:LASTEXITCODE = 0; return }
