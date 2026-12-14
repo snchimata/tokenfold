@@ -1455,6 +1455,7 @@ fn launch_owns_the_proxy_and_preserves_agent_exit_and_literal_arguments() {
             .env_remove("https_proxy")
             .env_remove("HTTP_PROXY")
             .env_remove("http_proxy")
+            .env("TOKENFOLD_TEST_LAUNCH_AGENT", route[0])
             .env("TOKENFOLD_TEST_PROXY_VERSION", version)
             .env("TOKENFOLD_TEST_QUIET_ENV", if quiet { "1" } else { "0" })
             .env("TOKENFOLD_TEST_PROXY_EXITED", &ended)

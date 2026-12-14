@@ -1794,9 +1794,18 @@ but does not weaken HTTPS checks.
 `--max-body-bytes` is the admission limit (100 MiB by default). The proxy
 rejects requests above it with HTTP 413. A custom admission or compression
 inspection limit disables automatic launcher reuse, so a launch cannot silently
-inherit different limits from a running proxy. `--max-compress-bytes` instead limits
-inspection and compression of bodies admitted for forwarding. It defaults to
-256 KiB (262,144 bytes). Over that cap, the proxy sends the body byte-for-byte
+inherit different limits from a running proxy.
+
+`--max-compress-bytes` limits inspection and compression of admitted requests.
+The default is 256 KiB (262,144 bytes), except when `tokenfold launch claude`
+(standard, not cloud) or `tokenfold launch codex` starts its own proxy. Those
+proxies default to 1 MiB (1,048,576 bytes). Explicit environment or config
+limits still win. Joining an existing proxy or service never changes its limit.
+
+The larger limit keeps longer conversations eligible for compression but can
+increase local processing time and memory use. Crossing the limit can break a
+previously compressed prompt prefix and reduce provider cache reuse.
+Over the limit, the proxy sends the body byte-for-byte
 unchanged, without compression-path parsing, redaction, or local storage.
 The independently bounded context advisory can still inspect Anthropic
 Messages. The proxy returns the
@@ -1809,7 +1818,7 @@ Configure it with the flag, `TOKENFOLD_PROXY_MAX_COMPRESS_BYTES`, or
 `[proxy].max_compress_bytes`. The local Windows release-build pilot used one
 worker and synthetic tool schemas over loopback. At 256 KiB, its observed p95
 was 145–170 ms in two short runs, versus 229–243 ms at 512 KiB. This informed
-the default, not a hosted latency or allocation guarantee. Reproduce the
+the standalone default, not a hosted latency or allocation guarantee. Reproduce the
 uncapped schema pilot (token cache mode and envelope minification, not the default stable policy) with `python eval/research/measure_proxy_compression_cap.py
 <proxy-binary> --cap 104857600`.
 

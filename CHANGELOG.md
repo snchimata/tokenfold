@@ -21,6 +21,9 @@
   Existing version-pinned standalone CLI downloads are unchanged; for new
   releases, download the matching archive and verify it with `SHA256SUMS`.
 
+- Raise the default compression inspection limit from 256 KiB to 1 MiB for
+  proxies started by standard `tokenfold launch claude` and `tokenfold launch codex`.
+  Explicit limits, standalone proxies, services and joined proxies are unchanged.
 - Default provider forwarding to stable per-unit compression with session policy pins.
   Use `--cache-mode token --envelope-minify` for the previous Chat and Messages
   whole-envelope minifier. Unit telemetry labels local token estimates as approximate.

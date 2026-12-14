@@ -608,14 +608,22 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         policy: super::PolicySection,
     }
 
-    // Keep this private argv-only role out of the public ProxyArgs structure.
-    let schema = ProxyArgs::command().arg(
-        Arg::new("claude_service")
-            .long("claude-service")
-            .hide(true)
-            .action(ArgAction::SetTrue)
-            .conflicts_with_all(["launch_stdio", "healthcheck", "mcp_http"]),
-    );
+    // Keep these private argv-only roles out of the public ProxyArgs structure.
+    let schema = ProxyArgs::command()
+        .arg(
+            Arg::new("claude_service")
+                .long("claude-service")
+                .hide(true)
+                .action(ArgAction::SetTrue)
+                .conflicts_with_all(["launch_stdio", "healthcheck", "mcp_http"]),
+        )
+        .arg(
+            Arg::new("launch_long_history")
+                .long("launch-long-history")
+                .hide(true)
+                .action(ArgAction::SetTrue)
+                .requires("launch_stdio"),
+        );
     let flags = schema
         .clone()
         .try_get_matches_from(&argv)
@@ -657,6 +665,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
                 | "websocket_relay"
                 | "launch_stdio"
                 | "claude_service"
+                | "launch_long_history"
                 | "healthcheck"
                 | "mcp_http"
                 | "allow_trim"
@@ -846,6 +855,11 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
             ProxySource::Flag,
             "--claude-service requires uncompressed client usage",
         ));
+    }
+    if flags.get_flag("launch_long_history")
+        && sources["max_compress_bytes"] == ProxySource::Default
+    {
+        args.max_compress_bytes = 1024 * 1024;
     }
     if (args.launch_stdio || claude_service)
         && sources["upstream_timeout_secs"] == ProxySource::Default
@@ -1778,7 +1792,7 @@ mod tests {
         const TIMEOUT: &str = "TOKENFOLD_PROXY_UPSTREAM_TIMEOUT_SECS";
         if let Some(path) = std::env::var_os(CHILD) {
             let config = PathBuf::from(path);
-            let resolve = |mode: &str, role: Option<&str>, extra: &[&str]| {
+            let resolve_args = |mode: &str, role: Option<&str>, extra: &[&str]| {
                 let mut argv = vec![
                     OsString::from("tokenfold-proxy"),
                     "--config".into(),
@@ -1788,7 +1802,10 @@ mod tests {
                 ];
                 argv.extend(role.map(OsString::from));
                 argv.extend(extra.iter().copied().map(OsString::from));
-                let resolved = resolve_proxy_args(argv)?;
+                resolve_proxy_args(argv)
+            };
+            let resolve = |mode, role, extra: &[&str]| {
+                let resolved = resolve_args(mode, role, extra)?;
                 assert_eq!(resolved.args.stream_timeout_secs, Some(9));
                 Ok::<_, ProxyArgsError>((
                     resolved.args.upstream_timeout_secs,
@@ -1796,7 +1813,21 @@ mod tests {
                 ))
             };
             let claude_modes = [Some("--launch-stdio"), Some("--claude-service")];
+            let limit = |extra: &[&str]| {
+                let resolved = resolve_args("provider", Some("--launch-stdio"), extra).unwrap();
+                (
+                    resolved.args.max_compress_bytes,
+                    resolved.sources["max_compress_bytes"],
+                )
+            };
+            let managed = ["--launch-long-history"];
+            assert!(resolve_args("provider", None, &managed).is_err());
+            assert_eq!(
+                limit(&["--launch-long-history", "--max-compress-bytes=0"]),
+                (0, ProxySource::Flag)
+            );
             if std::env::var_os(TIMEOUT).is_some() {
+                assert_eq!(limit(&managed), (131072, ProxySource::Environment));
                 for role in claude_modes {
                     assert_eq!(
                         resolve("uncompressed", role, &[]).unwrap(),
@@ -1808,6 +1839,11 @@ mod tests {
                     );
                 }
             } else {
+                assert_eq!(
+                    limit(&[]),
+                    (DEFAULT_MAX_COMPRESS_BYTES, ProxySource::Default)
+                );
+                assert_eq!(limit(&managed), (1024 * 1024, ProxySource::Default));
                 assert_eq!(
                     resolve("provider", None, &[]).unwrap(),
                     (300, ProxySource::Default)
@@ -1846,6 +1882,10 @@ mod tests {
                         (300, ProxySource::ConfigFile)
                     );
                 }
+                std::fs::write(&config, "[proxy]\nmax_compress_bytes = 262144\n").unwrap();
+                assert_eq!(limit(&managed), (262144, ProxySource::ConfigFile));
+                std::fs::write(&config, "[proxy]\nlaunch_long_history = true\n").unwrap();
+                assert!(resolve_args("provider", Some("--launch-stdio"), &[]).is_err());
                 std::fs::write(&config, "[proxy]\nclaude_service = true\n").unwrap();
                 assert!(resolve("uncompressed", None, &[]).is_err());
             }
@@ -1869,10 +1909,14 @@ mod tests {
                 .args(["--exact", "config::proxy::tests::claude_roles_default_to_a_longer_exchange_without_overriding_host_limits"])
                 .env(CHILD, &config)
                 .env("TOKENFOLD_PROXY_CLAUDE_SERVICE", "true")
+                .env("TOKENFOLD_PROXY_LAUNCH_LONG_HISTORY", "true")
+                .env_remove("TOKENFOLD_PROXY_MAX_COMPRESS_BYTES")
                 .env_remove("TOKENFOLD_PROXY_STREAM_TIMEOUT_SECS")
                 .env_remove(TIMEOUT);
             if let Some(timeout) = timeout {
-                child.env(TIMEOUT, timeout);
+                child
+                    .env(TIMEOUT, timeout)
+                    .env("TOKENFOLD_PROXY_MAX_COMPRESS_BYTES", "131072");
             }
             let output = child.output().unwrap();
             std::fs::remove_file(&config).unwrap();

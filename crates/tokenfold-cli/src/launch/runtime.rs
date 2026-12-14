@@ -457,6 +457,9 @@ pub(super) fn run(
         eprintln!("Reusing Tokenfold proxy at {address}");
         address
     } else {
+        if matches!(agent, super::Agent::Claude | super::Agent::Codex) {
+            options.push("--launch-long-history".into());
+        }
         let mut proxy = OwnedProxy(start_proxy(&options, agent, mcp_token.as_deref())?);
         let Some(address) = proxy.ready(upstream, port, stateless, agent, &interrupted)? else {
             return Ok(130);

@@ -23,6 +23,10 @@ fn main() {
         assert_eq!(env::var(name).ok().as_deref(), expected, "{name}");
     }
     if proxy {
+        assert_eq!(
+            args.iter().any(|arg| arg == "--launch-long-history"),
+            env::var("TOKENFOLD_TEST_LAUNCH_AGENT").as_deref() == Ok("claude")
+        );
         let arg = |key| args.iter().position(|arg| arg == key).unwrap() + 1;
         assert_eq!(args[arg("--client-usage")], "uncompressed");
         if let Ok(upstream) = env::var("TOKENFOLD_TEST_GEMINI") {
