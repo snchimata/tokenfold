@@ -2416,6 +2416,25 @@ fn handle_passthrough<'a>(
     let invalid_json =
         can_compress_json && single_json && !body.is_empty() && original_metadata.is_err();
     let inspection_timed_out = can_compress_json && matches!(&original_metadata, Ok(None));
+    // A deadline can skip optional compression, not a broken model configuration.
+    // Only repeat interrupted inspection on the configuration-error path.
+    if can_compress_json
+        && !config.observe
+        && (legacy_format.is_some() || observation_route == Some(AdapterFormat::OpenAiResponses))
+        && tokenfold_core::models::configured_registry().is_err()
+    {
+        let fallback;
+        let metadata = if inspection_timed_out {
+            fallback = request_metadata(&body, None);
+            &fallback
+        } else {
+            &original_metadata
+        };
+        if matches!(metadata, Ok(Some(meta)) if meta.model.is_some() && meta.has_body_for(adapter))
+        {
+            return error_response(500, "compression configuration unavailable");
+        }
+    }
     let mut skip_reason = if encoded {
         Some("content_encoding")
     } else if bypassed {

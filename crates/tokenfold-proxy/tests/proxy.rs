@@ -9350,14 +9350,15 @@ fn invalid_model_override_never_forwards_the_unredacted_provider_request() {
     std::fs::write(&config, "[policy]\nreserve_output_tokens = 0\n").unwrap();
     std::fs::write(&models, "[broken-model-table\n").unwrap();
     for mode in [&[][..], LEGACY_ENVELOPE] {
-        verify_invalid_model_override(&config, &root, mode);
+        verify_invalid_model_override(&config, &root, mode, false);
+        verify_invalid_model_override(&config, &root, mode, true);
     }
     std::fs::remove_file(config).unwrap();
     std::fs::remove_file(models).unwrap();
     std::fs::remove_dir(root).unwrap();
 }
 
-fn verify_invalid_model_override(config: &Path, root: &Path, mode: &[&str]) {
+fn verify_invalid_model_override(config: &Path, root: &Path, mode: &[&str], slow_inspection: bool) {
     let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let address = upstream.server_addr().to_string();
     let proxy = ProxyProcess::start_with_env(
@@ -9369,7 +9370,10 @@ fn verify_invalid_model_override(config: &Path, root: &Path, mode: &[&str]) {
         .concat(),
         &[
             ("TOKENFOLD_CONFIG_DIR", root.to_str().unwrap()),
-            ("TOKENFOLD_POLICY_DEADLINE_MS", "25"),
+            (
+                "TOKENFOLD_POLICY_DEADLINE_MS",
+                if slow_inspection { "1" } else { "25" },
+            ),
         ],
     );
     let captured = thread::spawn(move || {
@@ -9384,6 +9388,16 @@ fn verify_invalid_model_override(config: &Path, root: &Path, mode: &[&str]) {
         {"role":"user","content":"sk-proj-synthetic_never_forward_test_value"}
     ]})
     .to_string();
+    // The optional metadata pass may run out of time before reaching the model.
+    let wire = if slow_inspection {
+        format!(
+            r#"{{"padding":[{}],{}"#,
+            "0,".repeat(40000) + "0",
+            &payload[1..]
+        )
+    } else {
+        payload.clone()
+    };
     let client: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .build()
@@ -9391,7 +9405,7 @@ fn verify_invalid_model_override(config: &Path, root: &Path, mode: &[&str]) {
     let response = client
         .post(proxy.url("/v1/chat/completions"))
         .header("Content-Type", "application/json")
-        .send(payload.as_bytes())
+        .send(wire.as_bytes())
         .unwrap();
     let status = response.status();
     let response_body = body_text(response);
