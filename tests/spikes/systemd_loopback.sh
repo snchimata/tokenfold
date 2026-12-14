@@ -41,6 +41,7 @@ chown nobody:nogroup localhost.key
 mount --bind "$PWD/ca.crt" /etc/ssl/certs/ca-certificates.crt
 mount --bind "$PWD" "$PWD"
 mount -o remount,bind,ro,nosuid,nodev "$PWD"
+mount --bind "$PWD/tokenfold" /usr/local/bin
 install -d -o nobody -g nogroup -m0700 /tmp/home /run/user/65534
 exec setpriv --reuid=nobody --regid=nogroup --clear-groups \
   --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
@@ -62,9 +63,9 @@ exec setpriv --reuid=nobody --regid=nogroup --clear-groups \
   systemctl --user is-active default.target
   systemctl --user set-environment "TOKENFOLD_CONFIG_DIR=$TOKENFOLD_CONFIG_DIR" "TOKENFOLD_DATA_DIR=$TOKENFOLD_DATA_DIR"
   systemctl --user show-environment | grep -Fx "TOKENFOLD_CONFIG_DIR=$TOKENFOLD_CONFIG_DIR" >/dev/null
-  cli=/tmp/fixture/tokenfold/tokenfold
-  printf '[proxy]\nupstream="https://api.anthropic.com"\n[analytics]\nenabled=false\n' > "$HOME/config.toml"
-  paths=(--proxy "$cli-proxy" --config "$HOME/config.toml")
+  cli=/usr/local/bin/tokenfold
+  printf '[proxy]\nupstream="https://api.anthropic.com"\n[analytics]\nenabled=false\n' > "$HOME/.config/tokenfold/tokenfold.toml"
+  paths=(--proxy "$cli-proxy" --config "$HOME/.config/tokenfold/tokenfold.toml")
   pid() { systemctl --user show tokenfold.service -p MainPID --value; }
   ready() {
     for _ in {1..100}; do
@@ -73,9 +74,35 @@ exec setpriv --reuid=nobody --regid=nogroup --clear-groups \
     done
     return 1
   }
+  # Keep the literal shipped hook commands under test without evaluating JSON as shell.
+  copilot_hook() {
+    /usr/local/bin/tokenfold service ensure --quiet --installed-only --proxy /usr/local/bin/tokenfold-proxy --config "$HOME/.config/tokenfold/tokenfold.toml" </dev/null
+  }
+  claude_hook() {
+    /usr/local/bin/tokenfold service ensure --quiet --installed-only --profile claude --proxy /usr/local/bin/tokenfold-proxy --config "$HOME/.config/tokenfold/tokenfold.toml" </dev/null
+  }
+  check_hook() {
+    "$cli" service stop
+    test "$(pid)" = 0
+    "$1" >hook.out
+    test ! -s hook.out
+    local started
+    started=$(pid)
+    test "$started" -gt 0
+    "$1" >hook.out
+    test ! -s hook.out
+    test "$(pid)" = "$started"
+    echo "PASS: $1 started and reused installed service"
+  }
+  for hook in copilot_hook claude_hook; do
+    if "$hook" >hook.out 2>&1; then exit 1; fi
+    grep -Fq 'service ensure requires an installed, enabled unit' hook.out
+    test ! -e .config/systemd/user/tokenfold.service
+  done
   "$cli" service install "${paths[@]}"
   python3 -I /tmp/fixture/tests/spikes/service_restart.py "$cli"
   test "$(pid)" -gt 0
+  check_hook copilot_hook
   for _ in {1..100}; do
     if curl -fsS --max-time 1 http://127.0.0.1:8787/health >/dev/null 2>&1; then break; fi
     sleep .05
@@ -85,6 +112,8 @@ exec setpriv --reuid=nobody --regid=nogroup --clear-groups \
   "$cli" service uninstall
   paths+=(--profile claude)
   "$cli" service ensure "${paths[@]}"
+  ready
+  check_hook claude_hook
   ready
   initial=$(pid)
   test "$initial" -gt 0

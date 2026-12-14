@@ -138,7 +138,7 @@ test("product service checks are restricted to labeled same-repo drafts", () => 
 
 test("Linux service probe uses a separate manager and a namespace-local TLS origin", () => {
   const qualification = job("named-client-loopback");
-  const probe = readFileSync(new URL("../tests/spikes/systemd_loopback.sh", import.meta.url), "utf8");
+  const probe = readFileSync(new URL("../tests/spikes/systemd_loopback.sh", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   assert.match(qualification, /sudo -n systemd-run --quiet --wait --pipe --collect[\s\S]*Delegate=yes[\s\S]*unshare --mount --net --pid --fork --mount-proc --propagation private[\s\S]*systemd_loopback\.sh/);
   assert.match(probe, /test "\$\(readlink \/proc\/self\/ns\/net\)" != "\$2"/);
   assert.match(probe, /test "\$\(readlink \/proc\/self\/ns\/mnt\)" != "\$3"/);
@@ -147,6 +147,14 @@ test("Linux service probe uses a separate manager and a namespace-local TLS orig
   assert.match(probe, /127\.0\.0\.1 localhost api\.anthropic\.com/);
   assert.match(qualification, /service_restart\}\.py "\$stage\/tests\/spikes\//);
   assert.match(probe, /python3 -I \/tmp\/fixture\/tests\/spikes\/service_restart\.py "\$cli"/);
+  const hooks = path => JSON.parse(readFileSync(new URL("../plugins/" + path + "/hooks/hooks.json", import.meta.url), "utf8")).hooks;
+  const claude = hooks("tokenfold-agent-hooks").SessionStart[0];
+  assert.equal(claude.matcher, "^startup$");
+  const copilot = hooks("tokenfold-copilot-hooks/com.github.copilot").sessionStart[0];
+  for (const [name, command] of [["claude", claude.hooks[0].command], ["copilot", copilot.bash]]) {
+    assert.ok(probe.includes(name + "_hook() {\n    " + command + "\n  }"));
+    assert.ok(probe.includes("check_hook " + name + "_hook"));
+  }
   assert.match(probe, /--seconds 1 --service-profile/);
   assert.equal(probe.match(/test "\$elapsed" -lt 10000/g)?.length, 2);
   assert.match(probe, /service uninstall[\s\S]*PASS: systemd lifecycle/);

@@ -61,7 +61,7 @@ def request():
 if __name__ == "__main__":
     if not __debug__ or socket.if_nameindex() != [(1, "lo")]:
         sys.exit("requires an isolated loopback-only guest with assertions enabled")
-    config = Path.home() / "config.toml"
+    config = Path.home() / ".config/tokenfold/tokenfold.toml"
     original = config.read_bytes()
     service = [sys.argv[1], "service"]
     with HTTPServer(("127.0.0.1", 0), Fixture) as old, HTTPServer(("127.0.0.1", 0), Fixture) as new:
