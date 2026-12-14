@@ -645,6 +645,8 @@ When reported, cache reads, cache writes (including Anthropic's one-hour subtota
 and reasoning tokens appear as separate counters. These do not change existing
 prompt, completion, or total counts. For Anthropic, the reported prompt count is
 uncached input, so the local delta is not a comparison against full provider input.
+Duplicate JSON keys, invalid counter types or conflicting aliases make usage
+malformed, even if an earlier streaming update looked valid.
 A provider that reports no usage, or a body whose usage
 cannot be read cleanly, records `usage_disposition: absent|malformed|oversized` with a
 `null` count rather than a zero -- and never changes what is forwarded.

@@ -15270,25 +15270,30 @@ fn gemini_usage_respects_the_advertised_response_framing() {
 
 #[test]
 fn a_malformed_usage_payload_disables_accounting_without_breaking_the_stream() {
-    let chunks = vec![
-        "data: {\"usage\":{\"total_tokens\":7}}\n\n",
+    for malformed in [
         "data: {truncated\n\n",
-        "data: [DONE]\n\n",
-    ];
-    let expected = chunks.concat();
-    let upstream_addr = spawn_sse_upstream(chunks);
-    let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &[]);
-    let response = ureq::post(proxy.url("/v1/chat/completions"))
-        .header("Content-Type", "application/json")
-        .send(&chat_request("gpt-4o", true))
-        .unwrap();
-    assert_eq!(body_text(response), expected);
+        "data: {\"usage\":{\"prompt_tokens\":7,\"prompt_tokens_details\":{\"cached_tokens\":-1}}}\n\n",
+    ] {
+        let chunks = vec![
+            "data: {\"usage\":{\"total_tokens\":7}}\n\n",
+            malformed,
+            "data: [DONE]\n\n",
+        ];
+        let expected = chunks.concat();
+        let upstream_addr = spawn_sse_upstream(chunks);
+        let proxy = ProxyProcess::start(&format!("http://{upstream_addr}"), &[]);
+        let response = ureq::post(proxy.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .send(&chat_request("gpt-4o", true))
+            .unwrap();
+        assert_eq!(body_text(response), expected);
 
-    let events = wait_for_events(&proxy, 1);
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].usage_disposition, UsageDisposition::Malformed);
-    assert_eq!(events[0].provider_usage, None);
-    assert_eq!(events[0].completion, CompletionState::Completed);
+        let events = wait_for_events(&proxy, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].usage_disposition, UsageDisposition::Malformed);
+        assert_eq!(events[0].provider_usage, None);
+        assert_eq!(events[0].completion, CompletionState::Completed);
+    }
 }
 
 #[test]

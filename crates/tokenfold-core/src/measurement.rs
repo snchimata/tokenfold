@@ -36,6 +36,7 @@ use serde_json::Value;
 
 use crate::errors::TokenFoldError;
 use crate::report::{EstimatorInfo, SimulationBlock};
+use crate::safety::parse_unambiguous_json;
 
 /// Version written for the [`MeasurementEvent`] contract. Minor versions may add fields;
 /// readers reject unsupported major versions.
@@ -455,14 +456,6 @@ enum ScanMode {
 }
 
 impl UsageScanner {
-    fn parse(&self, bytes: &[u8]) -> serde_json::Result<Value> {
-        if self.gemini {
-            crate::safety::parse_unambiguous_json(bytes)
-        } else {
-            serde_json::from_slice(bytes)
-        }
-    }
-
     /// Feeds bytes as they pass through. Retains at most one unterminated line, or one bounded
     /// JSON document.
     fn push(&mut self, chunk: &[u8]) {
@@ -559,7 +552,7 @@ impl UsageScanner {
     /// (the Ollama NDJSON shape). A body where no line parses as an object is malformed: a broken
     /// document must never read as a clean "absent".
     fn read_document(&mut self, pending: &[u8]) {
-        match self.parse(pending) {
+        match parse_unambiguous_json(pending) {
             Ok(value) => self.read_usage(&value),
             Err(_) if self.gemini => self.malformed = true,
             Err(_) => {
@@ -569,7 +562,7 @@ impl UsageScanner {
                     if line.is_empty() {
                         continue;
                     }
-                    match serde_json::from_slice::<Value>(line) {
+                    match parse_unambiguous_json(line) {
                         Ok(value) => {
                             saw_object = true;
                             self.read_usage(&value);
@@ -612,7 +605,7 @@ impl UsageScanner {
         if payload == b"[DONE]" || (self.gemini && payload.is_empty()) {
             return;
         }
-        match self.parse(payload) {
+        match parse_unambiguous_json(payload) {
             Ok(value) => self.read_usage(&value),
             Err(_) => self.malformed = true,
         }
@@ -640,23 +633,18 @@ impl UsageScanner {
         .into_iter()
         .flatten()
         .find(|usage| !usage.is_null());
-        match raw {
-            None => {
-                // No nested object: the object itself may be the usage, as in Ollama's
-                // non-streaming chat (`prompt_eval_count`/`eval_count` at the top level).
-                // Anything else is a chunk without usage — ignored, never malformed.
-                if let Some(usage) = usage_from_json(value) {
-                    self.usage.merge(usage);
-                    self.saw_usage = true;
-                }
+        // Ollama reports counters directly on the chunk. Unrelated chunks can
+        // lack counters, but a non-null usage object must contain a known count.
+        if raw.is_none() && !value.is_object() {
+            return;
+        }
+        match usage_from_json(raw.unwrap_or(value)) {
+            Some(usage) if usage != ProviderUsage::default() => {
+                self.usage.merge(usage);
+                self.saw_usage = true;
             }
-            Some(raw) => match usage_from_json(raw) {
-                Some(usage) => {
-                    self.usage.merge(usage);
-                    self.saw_usage = true;
-                }
-                None => self.malformed = true,
-            },
+            Some(_) if raw.is_none() => {}
+            _ => self.malformed = true,
         }
     }
 
@@ -700,38 +688,56 @@ impl UsageScanner {
     }
 }
 
-/// Reads a provider `usage` object. Ollama's non-streaming chat reports `prompt_eval_count` and
-/// `eval_count` at the top level instead of a nested `usage` object; those are accepted as the
-/// prompt/completion equivalent. `None` means the value cannot be accounted for (wrong type, or
-/// none of the known counters), which the caller treats as malformed.
+/// A missing or null counter is unreported. A malformed counter or contradictory
+/// aliases invalidate the entire snapshot, not just the field that failed to parse.
 fn usage_from_json(raw: &Value) -> Option<ProviderUsage> {
     raw.as_object()?;
-    let counter = |keys: &[&str]| keys.iter().find_map(|key| token_count(raw, key));
-    let detail = |groups: &[&str], key| {
-        groups
-            .iter()
-            .find_map(|group| token_count(raw.get(*group)?, key))
+    let details = |key: &str| match raw.get(key) {
+        None | Some(Value::Null) => Some(&Value::Null),
+        Some(group) => group.is_object().then_some(group),
     };
-    let input_details = ["prompt_tokens_details", "input_tokens_details"];
-    let usage = ProviderUsage {
-        prompt_tokens: counter(&["prompt_tokens", "input_tokens", "prompt_eval_count"]),
-        completion_tokens: counter(&["completion_tokens", "output_tokens", "eval_count"]),
-        total_tokens: counter(&["total_tokens"]),
-        cache_read_tokens: token_count(raw, "cache_read_input_tokens")
-            .or_else(|| detail(&input_details, "cached_tokens")),
-        cache_write_tokens: token_count(raw, "cache_creation_input_tokens")
-            .or_else(|| detail(&input_details, "cache_write_tokens")),
-        cache_write_1h_tokens: detail(&["cache_creation"], "ephemeral_1h_input_tokens"),
-        reasoning_tokens: detail(
-            &["completion_tokens_details", "output_tokens_details"],
-            "reasoning_tokens",
-        ),
+    let prompt = details("prompt_tokens_details")?;
+    let input = details("input_tokens_details")?;
+    let counter = |values: &[Option<&Value>]| {
+        let mut count = None;
+        for value in values.iter().flatten().filter(|v| !v.is_null()) {
+            let n = usize::try_from(value.as_u64()?).ok()?;
+            if count.replace(n).is_some_and(|previous| previous != n) {
+                return None;
+            }
+        }
+        Some(count)
     };
-    if usage == ProviderUsage::default() {
-        None
-    } else {
-        Some(usage)
-    }
+    Some(ProviderUsage {
+        prompt_tokens: counter(&[
+            raw.get("prompt_tokens"),
+            raw.get("input_tokens"),
+            raw.get("prompt_eval_count"),
+        ])?,
+        completion_tokens: counter(&[
+            raw.get("completion_tokens"),
+            raw.get("output_tokens"),
+            raw.get("eval_count"),
+        ])?,
+        total_tokens: counter(&[raw.get("total_tokens")])?,
+        cache_read_tokens: counter(&[
+            raw.get("cache_read_input_tokens"),
+            prompt.get("cached_tokens"),
+            input.get("cached_tokens"),
+        ])?,
+        cache_write_tokens: counter(&[
+            raw.get("cache_creation_input_tokens"),
+            prompt.get("cache_write_tokens"),
+            input.get("cache_write_tokens"),
+        ])?,
+        cache_write_1h_tokens: counter(&[
+            details("cache_creation")?.get("ephemeral_1h_input_tokens")
+        ])?,
+        reasoning_tokens: counter(&[
+            details("completion_tokens_details")?.get("reasoning_tokens"),
+            details("output_tokens_details")?.get("reasoning_tokens"),
+        ])?,
+    })
 }
 
 fn gemini_usage_from_json(raw: &Value) -> Option<ProviderUsage> {
@@ -750,10 +756,6 @@ fn gemini_usage_from_json(raw: &Value) -> Option<ProviderUsage> {
         ..ProviderUsage::default()
     };
     (usage != ProviderUsage::default()).then_some(usage)
-}
-
-fn token_count(value: &Value, key: &str) -> Option<usize> {
-    usize::try_from(value.get(key)?.as_u64()?).ok()
 }
 
 fn trim_ascii(bytes: &[u8]) -> &[u8] {
@@ -1301,6 +1303,56 @@ mod tests {
         assert_eq!(events[0].usage_disposition, UsageDisposition::Malformed);
         assert_eq!(events[0].provider_usage, None);
         assert_eq!(events[0].completion, CompletionState::Completed);
+    }
+
+    #[test]
+    fn malformed_counter_suppresses_partial_usage_even_after_valid_snapshots() {
+        for invalid in [
+            r#"{"usage":{"prompt_tokens":7,"completion_tokens":-1}}"#,
+            r#"{"usage":{"input_tokens":7,"prompt_tokens":8}}"#,
+            r#"{"message":{"usage":{"input_tokens":7,"cache_read_input_tokens":"4"}}}"#,
+            r#"{"message":{"usage":{"input_tokens":7,"cache_creation":{"ephemeral_1h_input_tokens":false}}}}"#,
+            r#"{"response":{"usage":{"input_tokens":7,"input_tokens_details":{"cached_tokens":0.5}}}}"#,
+            r#"{"usage":{"output_tokens":7,"output_tokens_details":[]}}"#,
+            r#"{"usage":{"completion_tokens":7,"completion_tokens_details":{"reasoning_tokens":-1}}}"#,
+            r#"{"prompt_eval_count":7,"eval_count":"1"}"#,
+        ] {
+            let body =
+                format!("data: {{\"usage\":{{\"total_tokens\":42}}}}\n\ndata: {invalid}\n\n");
+            let (forwarded, events) = forward(body.as_bytes(), spec());
+            assert_eq!(forwarded, body.as_bytes());
+            assert_eq!(
+                events[0].usage_disposition,
+                UsageDisposition::Malformed,
+                "{invalid}"
+            );
+            assert_eq!(events[0].provider_usage, None);
+        }
+    }
+
+    #[test]
+    fn duplicate_usage_keys_do_not_survive_document_or_line_fallback() {
+        for body in [
+            r#"{"usage":{"total_tokens":8,"total\u005ftokens":7}}"#,
+            "{\"eval_count\":1}\n{\"eval_count\":2,\"eval_count\":3}\n",
+            "data: {\"usage\":null,\"usage\":{\"total_tokens\":8}}\n\n",
+        ] {
+            let (forwarded, events) = forward(body.as_bytes(), spec());
+            assert_eq!(forwarded, body.as_bytes());
+            assert_eq!(events[0].usage_disposition, UsageDisposition::Malformed);
+            assert_eq!(events[0].provider_usage, None);
+        }
+    }
+
+    #[test]
+    fn consistent_aliases_nullable_details_and_extensions_are_accepted() {
+        let body = br#"{"usage":{"prompt_tokens":7,"input_tokens":7,"output_tokens":null,"input_tokens_details":null,"prompt_tokens_details":{"cached_tokens":0},"future":"unknown"}}"#;
+        let (forwarded, events) = forward(body, spec());
+        assert_eq!(forwarded, body);
+        let usage = events[0].provider_usage.unwrap();
+        assert_eq!(usage.prompt_tokens, Some(7));
+        assert_eq!(usage.completion_tokens, None);
+        assert_eq!(usage.cache_read_tokens, Some(0));
     }
 
     #[test]
