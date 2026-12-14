@@ -92,3 +92,65 @@ def test_model_keeps_history_and_native_handles():
     messages[-1]["content"].append({"cachePoint": {"type": "default"}})
     model.stream(messages)
     assert inner.request[0] is messages
+
+
+def test_model_replays_stable_tool_history_without_recounting_or_mutation():
+    receipts = []
+    inner = RecordingModel()
+    model = TokenfoldModel(inner, on_receipt=receipts.append)
+    history = [
+        {"role": "assistant", "content": [{"toolUse": CALL}]},
+        {"role": "user", "content": [{"toolResult": RESULT}]},
+    ]
+    model.stream(history)
+    first = inner.request[0]
+    assert first != history and len(receipts) == 1
+
+    history.extend([
+        {"role": "assistant", "content": [{"toolUse": dict(CALL, toolUseId="next")}]},
+        {"role": "user", "content": [{"toolResult": dict(RESULT, toolUseId="next")}]},
+    ])
+    model.stream(history)
+    second = inner.request[0]
+    assert second[:2] == first and second[-1] != history[-1]
+    assert len(receipts) == 2
+
+    history.append({"role": "assistant", "content": [{"text": "done"}]})
+    history.append({"role": "user", "content": [{"text": TEXT}]})
+    model.structured_output(dict, history)
+    prepared = inner.request[0]
+    assert prepared[:-2] == second and prepared[-1] is history[-1]
+    assert len(receipts) == 2
+    for index in (1, 3):
+        assert history[index]["content"][0]["toolResult"]["content"][0]["text"] == TEXT
+
+
+@pytest.mark.parametrize(("calls", "results"), [
+    ([{"toolUse": None}], [{"toolResult": RESULT}]),
+    ([{"toolUse": CALL}], [{"toolResult": None}]),
+    ([{"toolUse": CALL}] * 2, [{"toolResult": RESULT}] * 2),
+    ([{"toolUse": CALL}, {"toolUse": dict(CALL, toolUseId="next")}], [{"toolResult": RESULT}] * 2),
+    ([{"toolUse": CALL}], [{"toolResult": dict(RESULT, toolUseId="other")}]),
+    ([{"toolUse": CALL, "text": "mixed"}], [{"toolResult": RESULT}]),
+    ([{"toolUse": CALL}, {"cachePoint": {"type": "default"}}], [{"toolResult": RESULT}]),
+])
+def test_model_skips_ambiguous_pairs(calls, results):
+    history = [{"role": "assistant", "content": calls}, {"role": "user", "content": results}]
+    inner = RecordingModel()
+    receipts = []
+    TokenfoldModel(inner, on_receipt=receipts.append).stream(history)
+    assert inner.request[0] is history and not receipts
+
+
+def test_model_refuses_sensitive_historical_result_before_dispatch():
+    inner = RecordingModel()
+    sensitive = json.dumps({"key": "sk-" + "a" * 42}, indent=4)
+    history = [
+        {"role": "assistant", "content": [{"toolUse": CALL}]},
+        {"role": "user", "content": [{"toolResult": dict(RESULT, content=[{"text": sensitive}])}]},
+        {"role": "assistant", "content": [{"text": "done"}]},
+        {"role": "user", "content": [{"text": "continue"}]},
+    ]
+    with pytest.raises(ValueError, match="Sensitive tool result refused"):
+        TokenfoldModel(inner).stream(history)
+    assert not hasattr(inner, "request")

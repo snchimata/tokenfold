@@ -213,10 +213,15 @@ pub(super) fn responses_units<'a>(
             let diagnostic =
                 (link.is_some() && selection.invalid_tool_json.is_some() && !invalid_tool_json)
                     .then_some(&invalid_json_group);
+            let exec = link.is_some_and(|(_, call)| {
+                call["type"] == "function_call"
+                    && call["namespace"].is_null()
+                    && tool == Some("exec_command")
+            });
             let units = response_item_units(
                 item,
                 &raw,
-                (index, tool, mcp),
+                (index, tool, mcp, exec),
                 selection,
                 guard_numbers,
                 diagnostic,
@@ -319,7 +324,7 @@ pub(super) fn linked_opaque_responses_parts(
 fn response_item_units<'a>(
     item: &'a Value,
     raw: &RawResponseItem<'a>,
-    (index, tool, mcp): (usize, Option<&'a str>, bool),
+    (index, tool, mcp, exec): (usize, Option<&'a str>, bool, bool),
     selection: &Selection<'_>,
     guard_numbers: bool,
     invalid_tool_json: Option<&Cell<bool>>,
@@ -361,7 +366,10 @@ fn response_item_units<'a>(
             if expired() || skip(content) {
                 return None;
             }
-            let format = if framed {
+            let command_json = exec
+                && part.is_none()
+                && codex_exec_body(content).is_some_and(|body| is_eligible(body, policy, expired));
+            let format = if framed || command_json {
                 InputFormat::Json
             } else {
                 tool_result_format(
@@ -398,7 +406,7 @@ fn response_item_units<'a>(
     (!units.is_empty()).then_some(units)
 }
 
-pub(super) fn codex_mcp_body(content: &str) -> Option<&str> {
+fn after_wall_time(content: &str) -> Option<&str> {
     let content = content.strip_prefix("Wall time: ")?;
     let line_end = content.as_bytes()[..content.len().min(32)]
         .iter()
@@ -412,7 +420,40 @@ pub(super) fn codex_mcp_body(content: &str) -> Option<&str> {
     {
         return None;
     }
-    rest.strip_prefix("\nOutput:\n")
+    Some(rest)
+}
+
+pub(super) fn codex_exec_body(content: &str) -> Option<&str> {
+    let content = if let Some(chunk) = content.strip_prefix("Chunk ID: ") {
+        let id = chunk.get(..6)?;
+        if !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        chunk[6..].strip_prefix('\n')?
+    } else {
+        content
+    };
+    let rest = after_wall_time(content)?.strip_prefix("\nProcess exited with code 0\n")?;
+    let rest = if let Some(count) = rest.strip_prefix("Original token count: ") {
+        let end = count.as_bytes().iter().take(21).position(|&b| b == b'\n')?;
+        if end == 0 || !count.as_bytes()[..end].iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        &count[end + 1..]
+    } else {
+        rest
+    };
+    let body = rest.strip_prefix("Output:\n")?;
+    Some(
+        body.strip_suffix("\r\n")
+            .or_else(|| body.strip_suffix('\n'))
+            .unwrap_or(body),
+    )
+}
+
+pub(super) fn codex_mcp_body(content: &str) -> Option<&str> {
+    after_wall_time(content)?
+        .strip_prefix("\nOutput:\n")
         .filter(|body| body.starts_with('['))
 }
 

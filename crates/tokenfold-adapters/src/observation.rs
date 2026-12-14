@@ -111,11 +111,11 @@ pub const OBSERVATION_POLICY_REVISION: &str = "1.5";
 
 /// The revision of the adapter's unit eligibility and verification rules.
 pub fn observation_policy_revision(format: AdapterFormat) -> &'static str {
-    if matches!(
+    if format == AdapterFormat::OpenAiResponses {
+        "1.7"
+    } else if matches!(
         format,
-        AdapterFormat::OpenAiChat
-            | AdapterFormat::OpenAiResponses
-            | AdapterFormat::GeminiGenerateContent
+        AdapterFormat::OpenAiChat | AdapterFormat::GeminiGenerateContent
     ) {
         "1.6"
     } else {
@@ -3998,7 +3998,9 @@ fn splice_unit(
             None => return Err("deadline".into()),
         }
         if item.format == InputFormat::Json && sdk.as_ref().is_some_and(|sdk| sdk.guard_numbers) {
-            let text = provider::codex_mcp_body(item.content).unwrap_or(item.content);
+            let text = provider::codex_mcp_body(item.content)
+                .or_else(|| provider::codex_exec_body(item.content))
+                .unwrap_or(item.content);
             match tokenfold_core::transforms::json::has_out_of_range_integer(
                 text.as_bytes(),
                 &expired,
@@ -4073,6 +4075,40 @@ fn splice_unit(
     }
     if !same {
         return Err("selected observation does not match its wire value".into());
+    }
+    if item.role == "tool"
+        && item.tool == Some("exec_command")
+        && item.format == InputFormat::Json
+        && let Some(body) = provider::codex_exec_body(item.content)
+    {
+        if let Some(reason) = compression.original_rewrite_guard(body.as_bytes(), &expired) {
+            if expired() {
+                return Err("deadline".into());
+            }
+            candidate.extend_from_slice(wire);
+            return Ok(UnitEdit::Inline(reason));
+        }
+        let mut policy = compression.clone();
+        policy.representation = Some(Representation::Json);
+        if let Some(text) = compress_result(body, InputFormat::Json, &policy, start, estimator)?
+            && tokenfold_core::safety::json_matches_minified_checked(
+                body.as_bytes(),
+                text.as_bytes(),
+                &expired,
+            )
+        {
+            let offset = body.as_ptr() as usize - item.content.as_ptr() as usize;
+            let replacement =
+                wire::splice_string(item.wire, &[(offset..offset + body.len(), text)], &expired)
+                    .ok_or("could not prove command output wire span")?;
+            candidate.extend_from_slice(&replacement);
+            return Ok(UnitEdit::Lossless("framed_json_whitespace_only"));
+        }
+        if expired() {
+            return Err("deadline".into());
+        }
+        candidate.extend_from_slice(wire);
+        return Ok(UnitEdit::Inline("no_verified_savings"));
     }
     if item.role == "tool"
         && let Some(body) = provider::codex_mcp_body(item.content)
@@ -5261,6 +5297,69 @@ mod tests {
         let output: Value = serde_json::from_slice(&output.bytes).unwrap();
         assert_eq!(output["messages"][2]["content"], small);
         assert_ne!(output["messages"][5]["content"], large);
+    }
+
+    #[test]
+    fn responses_minifies_only_successful_linked_exec_json_and_keeps_the_frame() {
+        let compact = shrinkable_result();
+        let pretty =
+            serde_json::to_string_pretty(&serde_json::from_str::<Value>(&compact).unwrap())
+                .unwrap();
+        let header = "Chunk ID: 834f0f\nWall time: 0.0123 seconds\nProcess exited with code 0\nOriginal token count: 1234\nOutput:\n";
+        let request = json!({"model":"fixture","previous_response_id":"resp_fixture","input":[
+            {"type":"function_call","name":"exec_command","call_id":"call_one","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_one","output":format!("{header}{pretty}\r\n")}
+        ]});
+        let run = |value: &Value| {
+            compress_observations(
+                AdapterFormat::OpenAiResponses,
+                value.to_string().as_bytes(),
+                &enabled(),
+                &compression_policy(),
+            )
+            .unwrap()
+            .bytes
+        };
+        let mut expected = request.clone();
+        expected["input"][1]["output"] = json!(format!("{header}{compact}\r\n"));
+        assert_eq!(run(&request), expected.to_string().as_bytes());
+        assert_eq!(run(&expected), expected.to_string().as_bytes());
+        let mut resumed = request.clone();
+        let mut compact_history = expected.clone();
+        for turn in [&mut resumed, &mut compact_history] {
+            turn["input"].as_array_mut().unwrap().extend([
+                json!({"role":"assistant","content":"complete"}),
+                json!({"role":"user","content":"next"}),
+            ]);
+        }
+        assert_eq!(run(&resumed), compact_history.to_string().as_bytes());
+        for bad in [
+            header.replace("code 0", "code 1"),
+            header.replace(
+                "Process exited with code 0",
+                "Process running with session ID 123",
+            ),
+            header.replace("834f0f", "invalid"),
+            header.replace("1234", "none"),
+        ] {
+            let mut blocked = request.clone();
+            blocked["input"][1]["output"] = json!(format!("{bad}{pretty}"));
+            assert_eq!(run(&blocked), blocked.to_string().as_bytes());
+        }
+        for body in [
+            format!("{pretty}trailing"),
+            format!("{{\"x\":1,\"x\":{pretty}}}"),
+        ] {
+            let mut blocked = request.clone();
+            blocked["input"][1]["output"] = json!(format!("{header}{body}"));
+            assert_eq!(run(&blocked), blocked.to_string().as_bytes());
+        }
+        let mut blocked = request.clone();
+        blocked["input"][0]["namespace"] = json!("mcp__fixture");
+        assert_eq!(run(&blocked), blocked.to_string().as_bytes());
+        blocked["input"].as_array_mut().unwrap().remove(0);
+        blocked["input"][0]["name"] = json!("exec_command");
+        assert_eq!(run(&blocked), blocked.to_string().as_bytes());
     }
 
     #[test]

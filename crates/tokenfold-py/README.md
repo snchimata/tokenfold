@@ -60,6 +60,12 @@ receive adopted decisions with the output text removed. CrewAI direct-answer
 and usage-limited tools are left untouched. Use one adapter per boundary;
 these are in-process wrappers, not a format for serializing tools.
 
+For Strands, choose the hook to compact new results after execution, or the
+model wrapper to keep stored history intact. The wrapper prepares eligible
+adjacent call/result pairs again on later outbound requests so prior results
+stay compact. Only the final result message can emit receipts; replaying
+earlier pairs does not count them again.
+
 ## Optional LangChain integration
 
 Install `tokenfold[langchain]` for LangChain Core (>=1.9.4).

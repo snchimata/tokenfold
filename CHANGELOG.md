@@ -27,6 +27,8 @@
 - Report invalid Anthropic cache marker layouts without moving markers or retrying requests.
 - Compress eligible Responses custom tool output text without changing call IDs, tool inputs,
   attachments, item order or the previous response ID.
+- Keep eligible Strands tool results compact across outbound conversation history without modifying stored messages.
+- Minify JSON in completed Codex command results while preserving the execution frame.
 - Minify nested JSON in matched Codex MCP results without changing the output frame.
 - Publish a locked run file for each bound proxy; `--stateless` keeps proxy state in memory.
   `--idle-exit-secs` removes the run record after an idle shutdown without cutting off active requests.

@@ -41,7 +41,7 @@ class TokenfoldHookProvider(HookProvider):
 
 
 class TokenfoldModel(Model):
-    """Prepare only the newest paired tool results, leaving stored history unchanged."""
+    """Prepare paired tool results on each outbound copy, leaving stored history unchanged."""
 
     def __init__(self, model: Model, *, on_receipt=None):
         self.model = model
@@ -50,33 +50,52 @@ class TokenfoldModel(Model):
     def _prepare_messages(self, messages):
         if not isinstance(messages, list) or len(messages) < 2:
             return messages
-        previous, latest = messages[-2:]
-        if previous.get("role") != "assistant" or latest.get("role") != "user":
-            return messages
+        prepared = messages
+        for index in range(1, len(messages)):
+            # Reapply the same transformation to history without reporting new tool events.
+            callback = self.on_receipt if index == len(messages) - 1 else None
+            message = self._prepare_pair(messages[index - 1], messages[index], callback)
+            if message is not messages[index]:
+                if prepared is messages:
+                    prepared = messages.copy()
+                prepared[index] = message
+        return prepared
+
+    @staticmethod
+    def _prepare_pair(previous, latest, on_receipt):
+        if (type(previous) is not dict or type(latest) is not dict
+                or previous.get("role") != "assistant" or latest.get("role") != "user"):
+            return latest
+        blocks = previous.get("content")
+        content = latest.get("content")
+        if type(blocks) is not list or type(content) is not list or not content:
+            return latest
         calls = {}
-        for block in previous["content"]:
+        for block in blocks:
+            if type(block) is not dict or len(block) != 1 or "cachePoint" in block:
+                return latest
             if "toolUse" in block:
                 call = block["toolUse"]
+                if type(call) is not dict or "input" not in call:
+                    return latest
                 key = call.get("toolUseId")
-                if type(key) is not str or key in calls:
-                    return messages
+                if type(key) is not str or not key or key in calls:
+                    return latest
                 calls[key] = call
-        content = latest["content"]
-        if any(set(block) != {"toolResult"} for block in content):
-            return messages
+        if any(type(block) is not dict or len(block) != 1 or type(block.get("toolResult")) is not dict
+               for block in content):
+            return latest
         ids = [block["toolResult"].get("toolUseId") for block in content]
         if len(ids) != len(calls) or any(type(key) is not str for key in ids) or set(ids) != calls.keys():
-            return messages
+            return latest
         changed = None
         for index, (key, block) in enumerate(zip(ids, content)):
-            result = _prepare(calls[key], block["toolResult"], self.on_receipt)
+            result = _prepare(calls[key], block["toolResult"], on_receipt)
             if result is not block["toolResult"]:
                 if changed is None:
                     changed = content.copy()
                 changed[index] = {"toolResult": result}
-        if changed is None:
-            return messages
-        return [*messages[:-1], {**latest, "content": changed}]
+        return latest if changed is None else {**latest, "content": changed}
 
     def stream(self, messages, *args, **kwargs):
         return self.model.stream(self._prepare_messages(messages), *args, **kwargs)
