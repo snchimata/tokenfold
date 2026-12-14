@@ -91,6 +91,8 @@ try {
     }
     $def = $scheduler.NewTask(0)
     $def.RegistrationInfo.URI = $path
+    # Registration persists its SDDL in the XML checked by every subsequent operation.
+    $def.RegistrationInfo.SecurityDescriptor = $security
     $def.Principal.Id = 'User'
     $def.Principal.UserId = $sid
     $def.Principal.LogonType = 3 # TASK_LOGON_INTERACTIVE_TOKEN

@@ -59,7 +59,14 @@ function Show-Registration {
     $elements = [regex]::Matches($d.XmlText, '<([a-zA-Z]+)\b') |
         ForEach-Object { $_.Groups[1].Value }
     $id = Get-Generation
+    $account = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $expected = 'O:' + $sid + 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')'
     Write-Host (@{
+        principalName = $d.Principal.UserId -ceq $account
+        triggerName = $trigger.UserId -ceq $account
+        xmlSids = [regex]::Matches($d.XmlText, "<UserId>$sid</UserId>").Count
+        descriptor = $d.RegistrationInfo.SecurityDescriptor -ceq $expected
+        descriptorOwner = $task.GetSecurityDescriptor(5) -ceq $expected
         state = [int]$task.State; enabled = $task.Enabled; path = $task.Path.Equals('\' + $name)
         ownerIndex = $trustees.IndexOf($sd.Owner.Value); aceIndices = @($aces)
         uri = $d.RegistrationInfo.URI -ceq $task.Path
