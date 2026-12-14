@@ -76,6 +76,7 @@ class ReplayScorecard(unittest.TestCase):
         right["tokenizer"]["cli_sha256"] = "f" * 64
         unmatched = replay.compare(left, right, cases)
         self.assertIsNone(unmatched["token_counts"])
+        self.assertIsNone(replay.wire_by_agent(unmatched)["claude"]["tokens"])
         self.assertIsNone(unmatched["rows"][0]["forwarded_token_delta"])
         right["tokenizer"] = dict(tokenizer)
         right["rows"][0].update(input_tokens=9, forwarded_tokens=9)
@@ -90,6 +91,20 @@ class ReplayScorecard(unittest.TestCase):
                             for row in failed if row["case"] == "claude"))
         self.assertTrue(all(row["forwarded_byte_delta"] == 0
                             for row in failed if row["case"] == "codex"))
+        changed = right["rows"][0]
+        changed.update(static_prefix_equal=False, forwarded_sha256="e" * 64,
+                       forwarded_tokens=14, forwarded_bytes=changed["input_bytes"] + 20)
+        summary = replay.wire_by_agent(replay.compare(left, right, cases))
+        self.assertFalse(summary["claude"]["prefix_comparable"])
+        self.assertEqual(summary["claude"]["tokens"]["delta"], -4)
+        self.assertEqual(summary["claude"]["bytes"]["delta"], -20)
+        self.assertTrue(summary["codex"]["prefix_comparable"])
+        self.assertEqual(summary["codex"]["tokens"]["delta"], 0)
+        changed["response_ok"] = False
+        incomplete = replay.wire_by_agent(replay.compare(left, right, cases))
+        self.assertIsNone(incomplete["claude"]["tokens"])
+        self.assertIsNone(incomplete["claude"]["bytes"])
+        self.assertEqual(incomplete["codex"], summary["codex"])
         right["rows"][0]["input_sha256"] = "f" * 64
         with self.assertRaisesRegex(ValueError, "pinned fixture"):
             replay.compare(left, right, cases)

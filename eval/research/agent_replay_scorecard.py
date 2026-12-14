@@ -360,6 +360,26 @@ def compare(left, right, cases):
             "rows": rows, "token_counts": tokenizer if matched else None, "provider_cache_hits": None, "model_quality": None}
 
 
+def wire_by_agent(comparison):
+    """Full request bodies, including tool injection. Not a cache or quality estimate."""
+    result = {}
+    for agent, route in CASES.items():
+        pairs = [p for p in comparison["rows"] if p["left"]["route"] == route]
+        complete = bool(pairs) and all(p[arm]["response_ok"] and p[arm]["forwarded_bytes"] is not None
+                                       for p in pairs for arm in ("left", "right"))
+        item = {"requests": len(pairs), "transport_ok": complete,
+                "prefix_comparable": complete and all(p["comparable"] for p in pairs)}
+        for unit in ("bytes", "tokens"):
+            if not complete or (unit == "tokens" and comparison["token_counts"] is None):
+                item[unit] = None
+                continue
+            left, right = (sum(p[arm]["forwarded_" + unit] for p in pairs) for arm in ("left", "right"))
+            item[unit] = {"input": sum(p["left"]["input_" + unit] for p in pairs),
+                          "left": left, "right": right, "delta": left - right}
+        result[agent] = item
+    return result
+
+
 def read_report(path):
     def unique(pairs):
         obj = dict(pairs)
@@ -441,6 +461,8 @@ def main():
     record.add_argument("--tokenizer-cli", type=Path, help="local Tokenfold CLI with exact o200k_base receipt")
     record.add_argument("--tokenizer-sha256", help="require this exact CLI binary SHA-256")
     cmp = commands.add_parser("compare")
+    cmp.add_argument("--wire", action="store_true",
+                     help="also total complete requests by agent, independent of prefix equality")
     cmp.add_argument("left", type=Path)
     cmp.add_argument("right", type=Path)
     for command in (record, cmp):
@@ -450,6 +472,8 @@ def main():
         cases = load_cases(args.suite)
         report = (capture(args, cases) if args.mode == "capture"
                   else compare(read_report(args.left), read_report(args.right), cases))
+        if args.mode == "compare" and args.wire:
+            report["wire_by_agent"] = wire_by_agent(report)
         encoded = json.dumps(report, indent=2, allow_nan=False)
         limit = MAX_REPORT if args.mode == "capture" else MAX_RESULT
         if len(encoded) + 1 > limit:

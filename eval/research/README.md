@@ -141,6 +141,17 @@ sessions nor held-out downstream task-fidelity evidence. Compare prefix-valid
 outcomes and guard failures separately; do not reuse the original suite's
 Headroom observations as holdout evidence.
 
+### Full request size by agent
+
+Run `python3 eval/research/agent_replay_scorecard.py compare --suite holdout --wire tokenfold.json headroom.json`
+to add `wire_by_agent` to the strict comparison. Claude and Codex are scored
+separately. Each total includes every request body, including extra tools and
+cache markers. Negative deltas favor the left arm. An unsuccessful or missing
+forward suppresses that agent's totals; unmatched tokenizers suppress token
+totals. Prefix changes remain visible and still disqualify the strict comparison.
+These are offline o200k_base counts, not provider billing, cache hits, or model
+quality. Never use an aggregate win to offset a loss on the other agent.
+
 ### Interpret the output
 
 The report contains input and forwarded SHA-256/UTF-8 byte counts, a fixed
