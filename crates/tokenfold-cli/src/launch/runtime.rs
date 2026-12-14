@@ -268,7 +268,7 @@ pub(super) fn copilot_command(home: &Path, version: &str) -> Result<Command, Tok
 
 fn codex_probe(path: &Path, args: &[&str], read_stderr: bool) -> Option<String> {
     let mut command = Command::new(path);
-    codex_http_proxy(&mut command, "http://127.0.0.1:0", "");
+    command.envs(codex_http_proxy("http://127.0.0.1:0", ""));
     command
         .args(args)
         .env_remove("CODEX_API_KEY")
@@ -324,18 +324,20 @@ pub(super) fn probe_output(mut command: Command, read_stderr: bool) -> Option<St
     String::from_utf8(bytes).ok()
 }
 
-pub(super) fn codex_http_proxy(command: &mut Command, base: &str, no_proxy: &str) {
-    for name in [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-    ] {
-        command.env(name, base);
-    }
-    command.env("NO_PROXY", no_proxy).env("no_proxy", no_proxy);
+pub(super) fn codex_http_proxy<'a>(
+    base: &'a str,
+    no_proxy: &'a str,
+) -> [(&'static str, &'a str); 8] {
+    [
+        ("HTTP_PROXY", base),
+        ("HTTPS_PROXY", base),
+        ("ALL_PROXY", base),
+        ("http_proxy", base),
+        ("https_proxy", base),
+        ("all_proxy", base),
+        ("NO_PROXY", no_proxy),
+        ("no_proxy", no_proxy),
+    ]
 }
 
 pub(super) enum ProxyMode<'a> {

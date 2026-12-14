@@ -290,6 +290,8 @@ fn launch_mcp_previews_only_session_registration_without_tokens_or_files() {
             );
         } else {
             assert_eq!(argv[0], "exec");
+            assert_eq!(argv[7], "-c");
+            assert_eq!(argv[8], r#"cli_auth_credentials_store="ephemeral""#);
             assert_eq!(argv[5], "-c");
             assert_eq!(
                 argv[6],
@@ -1008,6 +1010,8 @@ fn launch_codex_previews_the_builtin_provider_and_refuses_websocket_requirements
             .args(args)
             .env("PATH", root.join("no-binaries"))
             .env("CODEX_HOME", root.join("home"))
+            .env("HTTPS_PROXY", "private-proxy-canary")
+            .env("NO_PROXY", "private-bypass-canary")
             .env("TOKENFOLD_PORT", port)
             .env("TOKENFOLD_DATA_DIR", root.join("data"))
             .output()
@@ -1029,7 +1033,14 @@ fn launch_codex_previews_the_builtin_provider_and_refuses_websocket_requirements
     assert!(output.status.success(), "{:?}", output);
     let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(plan["routing"], "argv");
-    assert_eq!(plan["env"], serde_json::json!({}));
+    let proxy = "http://127.0.0.1:8123";
+    let expected = serde_json::json!({
+        "HTTP_PROXY":proxy, "HTTPS_PROXY":proxy, "ALL_PROXY":proxy,
+        "http_proxy":proxy, "https_proxy":proxy, "all_proxy":proxy,
+        "NO_PROXY":"127.0.0.1", "no_proxy":"127.0.0.1"
+    });
+    assert_eq!(plan["env"], expected);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("private-"));
     assert_eq!(
         plan["argv"],
         serde_json::json!([
@@ -1073,6 +1084,7 @@ fn launch_codex_previews_the_builtin_provider_and_refuses_websocket_requirements
         );
         assert!(output.status.success(), "{output:?}");
         let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(plan["env"], expected);
         assert_eq!(
             plan["argv"],
             serde_json::json!([
@@ -1080,7 +1092,9 @@ fn launch_codex_previews_the_builtin_provider_and_refuses_websocket_requirements
                 "-c",
                 "model_provider=\"openai\"",
                 "-c",
-                "openai_base_url=\"http://127.0.0.1:8123/v1\""
+                "openai_base_url=\"http://127.0.0.1:8123/v1\"",
+                "-c",
+                "cli_auth_credentials_store=\"ephemeral\""
             ])
         );
         assert_eq!(plan["forwarded_arg_count"], 4);

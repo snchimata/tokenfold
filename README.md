@@ -264,7 +264,9 @@ agent credentials, and shows port `0` as the OS-assigned port placeholder unless
 `TOKENFOLD_PORT` is set. Claude's existing `ENABLE_TOOL_SEARCH` wins over the
 launcher flag. The Codex preview shows the built-in OpenAI API route, not a
 custom provider or a ChatGPT sign-in route. Put `exec` or `e` immediately after
-Tokenfold's `--` to preview the matching subcommand overrides. Use Codex's own
+Tokenfold's `--` to preview the matching subcommand overrides, including
+the ephemeral credential store. The preview shows the loopback proxy variables
+Tokenfold sets, not their inherited values or your API key. Use Codex's own
 `--` before a literal prompt that resembles a CLI option.
 
 Add `--quiet-env` before `--` to set `NO_COLOR=1`, `PAGER=cat`, `GIT_PAGER=cat`,

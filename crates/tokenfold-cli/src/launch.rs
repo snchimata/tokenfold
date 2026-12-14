@@ -950,7 +950,12 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                 ));
             }
             check_codex_args(&args.forwarded)?;
-            argv = codex_route(codex_exec_prefix(&args.forwarded), &local);
+            if args.dry_run {
+                argv = codex_route(codex_exec_prefix(&args.forwarded), &local, args.mcp);
+                env.extend(
+                    runtime::codex_http_proxy(&local, "127.0.0.1").map(|(k, v)| (k, v.to_owned())),
+                );
+            }
         }
     }
     if args.mcp
@@ -985,15 +990,10 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
                 .transpose()?;
             return runtime::run(agent, config, &upstream, port, mode, terminal, |address| {
                 let local = format!("http://{address}");
-                child.args(codex_route(exec, &local));
-                if args.mcp {
-                    child.args(mcp_args(agent, &local));
-                }
-                if exec.is_some() {
-                    child.args(["-c", "cli_auth_credentials_store=\"ephemeral\""]);
-                }
-                child.args(forwarded);
-                runtime::codex_http_proxy(&mut child, &local, "127.0.0.1");
+                child
+                    .args(codex_route(exec, &local, args.mcp))
+                    .args(forwarded);
+                child.envs(runtime::codex_http_proxy(&local, "127.0.0.1"));
                 Ok((child, None))
             });
         }
@@ -1027,7 +1027,7 @@ pub(crate) fn run(mut args: LaunchArgs, config: Option<&Path>) -> Result<i32, To
             Ok((child, route))
         });
     }
-    if args.mcp && agent != Agent::Hermes {
+    if args.mcp && !matches!(agent, Agent::Hermes | Agent::Codex) {
         let registration = mcp_args(agent, &format!("http://127.0.0.1:{port}"));
         if matches!(agent, Agent::Claude) {
             argv.splice(..0, registration);
@@ -1236,9 +1236,9 @@ fn codex_exec_prefix(args: &[OsString]) -> Option<&str> {
         .filter(|arg| matches!(*arg, "exec" | "e"))
 }
 
-fn codex_route(command: Option<&str>, local: &str) -> Vec<String> {
+fn codex_route(command: Option<&str>, local: &str, mcp: bool) -> Vec<String> {
     // `exec` resolves its own overrides; this prefix is also used in the non-executing preview.
-    command
+    let mut argv: Vec<_> = command
         .into_iter()
         .map(str::to_owned)
         .chain([
@@ -1247,7 +1247,17 @@ fn codex_route(command: Option<&str>, local: &str) -> Vec<String> {
             "-c".into(),
             format!("openai_base_url=\"{local}/v1\""),
         ])
-        .collect()
+        .collect();
+    if mcp {
+        argv.extend(mcp_args(Agent::Codex, local));
+    }
+    if command.is_some() {
+        argv.extend([
+            "-c".into(),
+            "cli_auth_credentials_store=\"ephemeral\"".into(),
+        ]);
+    }
+    argv
 }
 
 fn check_live_codex_args(forwarded: &[OsString], exec: bool) -> Result<(), TokenFoldError> {
