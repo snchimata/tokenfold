@@ -74,6 +74,14 @@ check_auth() {
 }
 check_auth
 docker stop "$name" >/dev/null
+# Bind the tested image to the staged executables, not just their version strings.
+image_id=$(docker inspect --format '{{.Image}}' "$name")
+test "$image_id" = "$(docker image inspect --format '{{.Id}}' "$image")"
+for binary in tokenfold tokenfold-proxy; do
+    docker cp "$name:/usr/local/bin/$binary" - | tar -xO | cmp "$context/$binary" -
+done
+echo "Verified image config: $image_id"
+(cd "$context" && sha256sum tokenfold tokenfold-proxy)
 if docker run --rm --network none --entrypoint /usr/local/bin/tokenfold-proxy "$image" \
     --healthcheck --bind 0.0.0.0:8787; then
     echo 'healthcheck unexpectedly succeeded without a running proxy' >&2
@@ -84,7 +92,7 @@ python3 scripts/smoke_compose.py "$image"
 # Fixed service names belong only on a disposable hosted runner.
 if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
     export TOKENFOLD_PROXY_TOKEN="$token" TOKENFOLD_PROXY_UPSTREAM=https://example.invalid
-    TOKENFOLD_IMAGE=$(docker image inspect --format '{{.Id}}' "$image")
+    TOKENFOLD_IMAGE=$image_id
     export TOKENFOLD_IMAGE
     service() { "$context/tokenfold" service "$1" --runtime "$runtime" "${@:2}"; }
     state() { service status --json | python3 -c 'import sys,json; print(json.load(sys.stdin)["state"])'; }

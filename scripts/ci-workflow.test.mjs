@@ -646,6 +646,8 @@ test("manual release rehearsal validates native container images without pushing
   assert.match(runner, /docker build --platform/);
   assert.ok(runner.includes('"${output[@]}" "$context"'));
   assert.ok(runner.includes('python3 scripts/smoke_compose.py "$image"'));
+  assert.match(runner, /docker stop "\$name"[\s\S]*for binary in tokenfold tokenfold-proxy; do\s+docker cp "\$name:\/usr\/local\/bin\/\$binary" - \| tar -xO \| cmp "\$context\/\$binary" -/);
+  assert.ok(runner.includes("TOKENFOLD_IMAGE=$image_id"));
   assert.match(runner, /--healthcheck/);
   assert.ok(runner.includes('"$context/tokenfold" service "$1" --runtime "$runtime"'));
   assert.ok(runner.includes('for runtime in docker podman; do'));
