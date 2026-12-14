@@ -47,6 +47,7 @@ function Invoke-Product([string]$Operation, [string]$Expected) {
     $params = @('service', $Operation, '--json', '--config', $config)
     if ($Operation -in 'install','ensure') { $params += @('--proxy', $childExe) }
     if ($Operation -eq 'ensure') { $params += '--installed-only' }
+    Write-Host "Checking service $Operation (expected: $Expected)"
     $response = & $exe @params
     if ($LASTEXITCODE -ne 0) { throw "Product service $Operation failed" }
     $result = $response -join [Environment]::NewLine | ConvertFrom-Json
