@@ -118,6 +118,47 @@ jobs:
       - name: Exercise opt-in HTML, image, document and worksheet preparation
         run: *content-tests
 
+  compact-image:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'compact-image-qualification')
+    permissions:
+      contents: read
+    needs: test
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, arch: amd64, machine: "Advanced Micro Devices X86-64"}
+          - {os: ubuntu-24.04-arm, arch: arm64, machine: AArch64}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check native compact image without publishing
+        env:
+          ARCH: ${{ matrix.arch }}
+          MACHINE: ${{ matrix.machine }}
+          RUST_ALPINE: rust:1.98.1-alpine3.23@sha256:94a43bda4fd9b71fa3a74621c0982a646f83c7d1a3ba52bb4b7ddfd76d4dca93
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          context="$RUNNER_TEMP/image-context"
+          mkdir -p "$context/data"
+          touch "$context/data/.keep"
+          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -v "$context:/out" -w /src \
+            -e "RUSTUP_TOOLCHAIN=1.98.1-$(uname -m)-unknown-linux-musl" \
+            -e CARGO_TARGET_DIR=/tmp/build "$RUST_ALPINE" sh -ec '
+              cargo build --profile compact-container-rehearsal --locked -p tokenfold-core -p tokenfold-cli -p tokenfold-proxy --features tokenfold-core/compact-tokenizers
+              cp /tmp/build/compact-container-rehearsal/tokenfold /tmp/build/compact-container-rehearsal/tokenfold-proxy /out/'
+          sha256sum "$context"/tokenfold*
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          RUNNER_ENVIRONMENT=github-hosted bash scripts/smoke-container.sh "$context" "$ARCH" "$version" "$MACHINE"
+
   windows-product-service:
     if: >-
       github.event_name == 'pull_request' &&

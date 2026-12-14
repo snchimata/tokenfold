@@ -588,6 +588,16 @@ test("manual release rehearsal executes the verified native installer pair on fi
   assert.doesNotMatch(smoke, /cargo build|attestations: write|id-token: write|contents: write/);
 });
 
+test("native compact image checks are read-only and limited to labeled same-repo drafts", () => {
+  const check = job("compact-image");
+  assert.match(check, /github\.event_name == 'pull_request' &&\s+github\.event\.pull_request\.draft &&\s+github\.event\.pull_request\.head\.repo\.full_name == github\.repository &&\s+contains\(github\.event\.pull_request\.labels\.\*\.name, 'compact-image-qualification'\)/);
+  assert.match(check, /permissions:\s+contents: read\s+needs: test/);
+  assert.match(check, /ubuntu-24\.04, arch: amd64[\s\S]*ubuntu-24\.04-arm, arch: arm64/);
+  assert.match(check, /cargo build --profile compact-container-rehearsal --locked .*--features tokenfold-core\/compact-tokenizers/);
+  assert.match(check, /RUNNER_ENVIRONMENT=github-hosted bash scripts\/smoke-container\.sh/);
+  assert.doesNotMatch(check, /docker push|upload-artifact|: write/);
+});
+
 test("compact musl packaging is opt-in for manual rehearsal only", () => {
   const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   assert.match(release, /workflow_dispatch:\n\s+inputs:\n\s+compact_musl:\n\s+description:[^\n]+\n\s+type: boolean\n\s+default: false/);
