@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 from dataclasses import dataclass
 import unittest
 from unittest.mock import patch
@@ -147,9 +148,31 @@ class TestBedrockPreparation(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("botocore"), "optional cached Botocore serializer unavailable")
     def test_aws_serializer_accepts_the_prepared_kwargs_for_both_operations(self):
+        from botocore.config import Config
+        from botocore.httpsession import URLLib3Session
         from botocore.loaders import Loader
         from botocore.model import ServiceModel
         from botocore.serialize import create_serializer
+        from botocore.session import Session
+
+        class Signed(Exception):
+            pass
+
+        def capture(request, **kwargs):
+            raise Signed(request)
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AWS_")}
+        env.update(AWS_CONFIG_FILE=os.devnull, AWS_SHARED_CREDENTIALS_FILE=os.devnull,
+                   AWS_EC2_METADATA_DISABLED="true")
+        self.enterContext(patch.object(URLLib3Session, "send", side_effect=AssertionError("unexpected network")))
+        with patch.dict(os.environ, env, clear=True):
+            client = Session().create_client(
+                "bedrock-runtime", region_name="us-east-1", endpoint_url="https://fixture.invalid",
+                aws_access_key_id="synthetic", aws_secret_access_key="not-a-credential",
+                config=Config(signature_version="v4", retries={"max_attempts": 0}),
+            )
+        self.addCleanup(client.close)
+        client.meta.events.register("before-send.bedrock-runtime.*", capture)
 
         model = ServiceModel(Loader().load_service_model("bedrock-runtime", "service-2"))
         serializer = create_serializer(model.metadata["protocol"])
@@ -161,3 +184,10 @@ class TestBedrockPreparation(unittest.TestCase):
                 body = json.loads(wire["body"])
                 self.assertEqual(body["messages"][-1]["content"][0]["toolResult"]["content"][0]["text"], COMPACT)
                 self.assertEqual(body["messages"][2]["content"][0]["toolResult"]["content"][0]["text"], PRETTY)
+                operation = client.converse if name == "Converse" else client.converse_stream
+                with self.assertRaises(Signed) as intercepted:
+                    operation(**prepared)
+                signed = intercepted.exception.args[0]
+                self.assertEqual(signed.url, "https://fixture.invalid/model/fixture-model" + path)
+                self.assertEqual(signed.body, wire["body"])
+                self.assertTrue(signed.headers["Authorization"].startswith(b"AWS4-HMAC-SHA256 Credential=synthetic/"))
