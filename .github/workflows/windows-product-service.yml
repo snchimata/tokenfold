@@ -54,13 +54,15 @@ jobs:
           $null = $scheduler.GetFolder('\')
           [Console]::WriteLine('folder')
           """
-          for profile in (False, True):
-              if profile:
-                  env["USERPROFILE"] = os.environ["USERPROFILE"]
+          paths = ("USERPROFILE", "LOCALAPPDATA", "TEMP", "TMP", "ProgramFiles", "ComSpec")
+          for label, keys in (("paths", paths), ("temp", ("TEMP", "TMP")),
+                              ("system", ("SystemDrive", "COMPUTERNAME", "OS", "PROCESSOR_ARCHITECTURE")),
+                              ("combined", paths + ("SystemDrive", "COMPUTERNAME", "OS", "PROCESSOR_ARCHITECTURE", "APPDATA", "ProgramData"))):
+              child = dict(env, **{key: os.environ[key] for key in keys})
               start = time.monotonic()
               try:
                   result = subprocess.run([ps / "powershell.exe", "-NoLogo", "-NoProfile",
-                      "-NonInteractive", "-Command", script], cwd=system, env=env,
+                      "-NonInteractive", "-Command", script], cwd=system, env=child,
                       creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
                       capture_output=True, timeout=45)
                   output, status = result.stdout, result.returncode
@@ -68,4 +70,4 @@ jobs:
                   output, status = error.stdout or b"", "timeout"
               stages = [s for s in ("ready", "created", "connected", "folder")
                         if s.encode() in output.splitlines()]
-              print(profile, status, round(time.monotonic() - start, 2), stages)
+              print(label, status, round(time.monotonic() - start, 2), stages)
