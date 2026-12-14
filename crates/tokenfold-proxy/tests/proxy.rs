@@ -9353,9 +9353,56 @@ fn invalid_model_override_never_forwards_the_unredacted_provider_request() {
         verify_invalid_model_override(&config, &root, mode, false);
         verify_invalid_model_override(&config, &root, mode, true);
     }
+    verify_invalid_gemini_model_override(&config, &root);
     std::fs::remove_file(config).unwrap();
     std::fs::remove_file(models).unwrap();
     std::fs::remove_dir(root).unwrap();
+}
+
+fn verify_invalid_gemini_model_override(config: &Path, root: &Path) {
+    let (upstream, received) = spawn_echo_upstream_for(1);
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{upstream}"),
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "--upstream-provider",
+            "gemini",
+            "--cache-mode",
+            "token",
+        ],
+        &[
+            ("TOKENFOLD_CONFIG_DIR", root.to_str().unwrap()),
+            ("TOKENFOLD_POLICY_DEADLINE_MS", "1"),
+        ],
+    );
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let post = |path: &str, wire: &[u8]| {
+        client
+            .post(proxy.url(path))
+            .header("Content-Type", "application/json")
+            .send(wire)
+            .unwrap()
+    };
+    // Gemini identifies the model in the route, not the body.
+    let wire = serde_json::json!({
+        "padding": vec![0; 40000],
+        "contents": [{"role":"user","parts":[{"text":"hello"}]}]
+    })
+    .to_string();
+    assert_eq!(post(P20_GENERATE, wire.as_bytes()).status(), 500);
+    assert!(received.lock().unwrap().is_empty());
+    assert_eq!(post(P20_GENERATE, br#"{"metadata":true}"#).status(), 422);
+    let non_chat = br#"{ "contents": [{"parts":[{"text":"hello"}]}] }"#;
+    assert_eq!(
+        post("/v1beta/models/gemini-2.5-flash:countTokens", non_chat).status(),
+        200
+    );
+    assert_eq!(*received.lock().unwrap(), non_chat);
 }
 
 fn verify_invalid_model_override(config: &Path, root: &Path, mode: &[&str], slow_inspection: bool) {

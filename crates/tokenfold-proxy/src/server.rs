@@ -2420,7 +2420,8 @@ fn handle_passthrough<'a>(
     // Only repeat interrupted inspection on the configuration-error path.
     if can_compress_json
         && !config.observe
-        && (legacy_format.is_some() || observation_route == Some(AdapterFormat::OpenAiResponses))
+        && stable_gemini.is_none()
+        && (legacy_format.is_some() || observation_route.is_some())
         && tokenfold_core::models::configured_registry().is_err()
     {
         let fallback;
@@ -2430,7 +2431,7 @@ fn handle_passthrough<'a>(
         } else {
             &original_metadata
         };
-        if matches!(metadata, Ok(Some(meta)) if meta.model.is_some() && meta.has_body_for(adapter))
+        if matches!(metadata, Ok(Some(meta)) if (gemini_model.is_some() || meta.model.is_some()) && meta.has_body_for(adapter))
         {
             return error_response(500, "compression configuration unavailable");
         }
