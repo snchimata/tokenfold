@@ -96,6 +96,10 @@ function Invoke-Product([string]$Operation, [string]$Expected) {
     $result = $response -join [Environment]::NewLine | ConvertFrom-Json
     if ($result.state -cne $Expected -or $result.enabled -isnot [bool] -or
         $result.enabled -ne ($Expected -cne 'not_installed')) {
+        if ($Expected -ceq 'active') {
+            $task = $folder.GetTask($name)
+            Write-Host "Task state=$($task.State) lastResult=$($task.LastTaskResult)"
+        }
         throw "Unexpected product state after $Operation"
     }
 }
@@ -200,15 +204,19 @@ try {
     Assert-SameSupervisor $first $same
     if ($first.Process.HasExited -or $same.Process.Id -ne $first.Process.Id) { throw 'Ensure replaced proxy' }
 
-    $restart = [Diagnostics.Stopwatch]::StartNew()
-    Invoke-Product restart active
-    if (!$first.Process.WaitForExit(5000)) { throw 'Original proxy survived restart' }
-    Invoke-Product status active
-    $next = Wait-Healthy $restart 90
-    $restart.Stop()
-    if ($first.Process.Id -eq $next.Process.Id -or $first.Supervisor -eq $next.Supervisor -or
-        (Get-Generation) -cne $generation -or !$folder.GetTask($name).Xml.Equals($definition) -or
-        $next.Process.HasExited) { throw 'Refusing crash of unverified proxy' }
+    foreach ($cycle in 1..3) {
+        $restart = [Diagnostics.Stopwatch]::StartNew()
+        Invoke-Product restart active
+        if (!$first.Process.WaitForExit(5000)) { throw 'Original proxy survived restart' }
+        Invoke-Product status active
+        $next = Wait-Healthy $restart 90
+        $restart.Stop()
+        if ($first.Process.Id -eq $next.Process.Id -or $first.Supervisor -eq $next.Supervisor -or
+            (Get-Generation) -cne $generation -or !$folder.GetTask($name).Xml.Equals($definition) -or
+            $next.Process.HasExited) { throw 'Refusing crash of unverified proxy' }
+        Write-Host "Restart $cycle verified in $($restart.ElapsedMilliseconds) ms"
+        $first = $next
+    }
 
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $next.Process.Kill()

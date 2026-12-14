@@ -60,8 +60,13 @@ function Confirm-State($target, $previous) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
         $current = (Read-Snapshot).State
-        if ($current -ceq $target) { return $target }
-        if ($current -cne $previous) { throw }
+        if ($current -ceq $target) {
+            # Stopping the scheduled supervisor closes a pipe. Its proxy can still be draining.
+            if ($op -cne 'stop') { return $target }
+            $endpoint = [Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 8787)
+            $network = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
+            if ($network.GetActiveTcpListeners() -notcontains $endpoint) { return $target }
+        } elseif ($current -cne $previous) { throw }
         [Threading.Thread]::Sleep(100)
     } while ($timer.ElapsedMilliseconds -lt 4000)
     throw
