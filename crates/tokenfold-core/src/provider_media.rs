@@ -5,6 +5,20 @@ use serde_json::Value;
 use crate::{InputFormat, fit::TokenCount, report::PassthroughMedia};
 
 pub fn audio_passthrough(body: &Value, format: InputFormat) -> Vec<PassthroughMedia> {
+    passthrough(body, format)
+        .into_iter()
+        .filter(|p| p.kind == "audio")
+        .collect()
+}
+
+pub fn openai_audio_passthrough(body: &Value, responses: bool) -> Vec<PassthroughMedia> {
+    openai_passthrough(body, responses)
+        .into_iter()
+        .filter(|p| p.kind == "audio")
+        .collect()
+}
+
+pub fn passthrough(body: &Value, format: InputFormat) -> Vec<PassthroughMedia> {
     let key = match format {
         InputFormat::Json => "contents",
         InputFormat::AnthropicJson => "messages",
@@ -12,45 +26,51 @@ pub fn audio_passthrough(body: &Value, format: InputFormat) -> Vec<PassthroughMe
         InputFormat::OpenAiJson => "input",
         _ => return Vec::new(),
     };
-    audio_passthrough_in(body, format, key)
+    passthrough_in(body, format, key)
 }
 
 /// Use the known OpenAI protocol rather than inferring it from other envelope fields.
-pub fn openai_audio_passthrough(body: &Value, responses: bool) -> Vec<PassthroughMedia> {
+pub fn openai_passthrough(body: &Value, responses: bool) -> Vec<PassthroughMedia> {
     let key = if responses { "input" } else { "messages" };
-    audio_passthrough_in(body, InputFormat::OpenAiJson, key)
+    passthrough_in(body, InputFormat::OpenAiJson, key)
 }
 
-fn audio_passthrough_in(body: &Value, format: InputFormat, key: &str) -> Vec<PassthroughMedia> {
-    let mut audio = Vec::new();
-    let mut record = |path| {
-        audio.push(PassthroughMedia {
-            kind: "audio".into(),
+fn passthrough_in(body: &Value, format: InputFormat, key: &str) -> Vec<PassthroughMedia> {
+    let mut media = Vec::new();
+    let mut record = |kind: &str, path| {
+        media.push(PassthroughMedia {
+            kind: kind.into(),
             path,
             token_count: TokenCount::unavailable(),
         });
     };
     if format == InputFormat::Json {
-        // Gemini REST supports both inline audio and file references. Do not read either.
+        // Gemini REST supports both inline data and file references. Do not read either.
         for (index, turn) in array(&body[key]).iter().enumerate() {
             for (part_index, part) in array(&turn["parts"]).iter().enumerate() {
-                if ["inlineData", "fileData", "inline_data", "file_data"]
+                let kind = ["inlineData", "fileData", "inline_data", "file_data"]
                     .iter()
-                    .any(|key| {
+                    .find_map(|key| {
                         let data = &part[*key];
-                        ["mimeType", "mime_type"].iter().any(|key| {
-                            data[*key].as_str().is_some_and(|mime| {
-                                mime.get(..6)
-                                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("audio/"))
-                            })
+                        ["mimeType", "mime_type"].iter().find_map(|key| {
+                            let (family, _) = data[*key].as_str()?.trim_start().split_once('/')?;
+                            if family.eq_ignore_ascii_case("audio") {
+                                Some("audio")
+                            } else if family.eq_ignore_ascii_case("application")
+                                || family.eq_ignore_ascii_case("text")
+                            {
+                                Some("document")
+                            } else {
+                                None
+                            }
                         })
-                    })
-                {
-                    record(format!("/contents/{index}/parts/{part_index}"));
+                    });
+                if let Some(kind) = kind {
+                    record(kind, format!("/contents/{index}/parts/{part_index}"));
                 }
             }
         }
-        return audio;
+        return media;
     }
     for (index, item) in array(&body[key]).iter().enumerate() {
         if format == InputFormat::OpenAiJson
@@ -58,7 +78,7 @@ fn audio_passthrough_in(body: &Value, format: InputFormat, key: &str) -> Vec<Pas
             && item["role"] == "assistant"
             && item["audio"].is_object()
         {
-            record(format!("/messages/{index}/audio"));
+            record("audio", format!("/messages/{index}/audio"));
         }
         let field = if key == "input"
             && matches!(
@@ -70,26 +90,33 @@ fn audio_passthrough_in(body: &Value, format: InputFormat, key: &str) -> Vec<Pas
             "content"
         };
         for (part_index, part) in array(&item[field]).iter().enumerate() {
-            if audio_part(part) {
-                record(format!("/{key}/{index}/{field}/{part_index}"));
+            if let Some(kind) = media_kind(part, format, key) {
+                record(kind, format!("/{key}/{index}/{field}/{part_index}"));
             } else if format == InputFormat::AnthropicJson && part["type"] == "tool_result" {
                 for (nested, child) in array(&part["content"]).iter().enumerate() {
-                    if audio_part(child) {
-                        record(format!(
-                            "/{key}/{index}/{field}/{part_index}/content/{nested}"
-                        ));
+                    if let Some(kind) = media_kind(child, format, key) {
+                        record(
+                            kind,
+                            format!("/{key}/{index}/{field}/{part_index}/content/{nested}"),
+                        );
                     }
                 }
             }
         }
     }
-    audio
+    media
 }
 
 fn array(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
-fn audio_part(value: &Value) -> bool {
-    matches!(value["type"].as_str(), Some("input_audio" | "audio"))
+fn media_kind(value: &Value, format: InputFormat, key: &str) -> Option<&'static str> {
+    match (format, key, value["type"].as_str()?) {
+        (_, _, "input_audio" | "audio") => Some("audio"),
+        (InputFormat::OpenAiJson, "input", "input_file")
+        | (InputFormat::OpenAiJson, "messages", "file")
+        | (InputFormat::AnthropicJson, "messages", "document") => Some("document"),
+        _ => None,
+    }
 }

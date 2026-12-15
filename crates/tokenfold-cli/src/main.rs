@@ -5,7 +5,6 @@ mod config;
 mod diff;
 mod doctor_route;
 mod doctor_store;
-#[cfg(feature = "docs")]
 mod documents;
 mod format;
 mod hook;
@@ -150,7 +149,6 @@ enum Command {
         workbook: PathBuf,
     },
     /// Report document counts and optional page-based estimates without forwarding input.
-    #[cfg(feature = "docs")]
     InspectDocuments(documents::Args),
     /// Experimentally prepare user images from a provider JSON request on stdin.
     #[cfg(feature = "image-resize")]
@@ -630,7 +628,6 @@ fn main() {
     }
     let global = GlobalFlags::from_cli(&cli);
     let result = match cli.cmd {
-        #[cfg(feature = "docs")]
         Command::InspectDocuments(args) => documents::run(args),
         #[cfg(feature = "docs")]
         Command::SheetCsv { sheet, workbook } => sheet_csv(global.experimental, &workbook, &sheet),
@@ -902,11 +899,7 @@ fn main() {
             TokenFoldError::ConfigError("prepare-images requires a build with image-resize".into()),
         ),
         #[cfg(not(feature = "docs"))]
-        Command::External(argv)
-            if argv
-                .first()
-                .is_some_and(|s| s == "sheet-csv" || s == "inspect-documents") =>
-        {
+        Command::External(argv) if argv.first().is_some_and(|s| s == "sheet-csv") => {
             Err(TokenFoldError::ConfigError(
                 "document commands require a build with the docs feature".into(),
             ))
@@ -922,7 +915,6 @@ fn main() {
     }
 }
 
-#[cfg(any(feature = "docs", feature = "image-resize"))]
 fn read_provider_stdin() -> Result<Vec<u8>, TokenFoldError> {
     use std::io::Read;
     const LIMIT: usize = 16 * 1024 * 1024;

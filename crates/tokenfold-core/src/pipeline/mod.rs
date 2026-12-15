@@ -223,7 +223,7 @@ pub fn provider_baseline(
     provider_baseline_with_openai_route(input, policy, start, None)
 }
 
-/// Use the adapter-selected OpenAI route when describing audio in the baseline.
+/// Use the adapter-selected OpenAI route when describing media in the baseline.
 #[doc(hidden)]
 pub fn provider_baseline_with_openai_route(
     input: CompressionInput,
@@ -643,7 +643,7 @@ fn compress_inner(
         }
         _ => estimator.info(),
     };
-    let (passthrough, audio_inspection_incomplete) = match path {
+    let (passthrough, media_inspection_incomplete) = match path {
         CompressionPath::RedactOnly {
             check_json: true,
             openai_responses,
@@ -668,7 +668,7 @@ fn compress_inner(
             match parsed {
                 Ok(Some(body)) => match openai_responses {
                     Some(responses) => (
-                        crate::provider_media::openai_audio_passthrough(&body, responses),
+                        crate::provider_media::openai_passthrough(&body, responses),
                         false,
                     ),
                     None if declared_format == InputFormat::OpenAiJson
@@ -678,7 +678,7 @@ fn compress_inner(
                         (Vec::new(), true)
                     }
                     None => (
-                        crate::provider_media::audio_passthrough(&body, declared_format),
+                        crate::provider_media::passthrough(&body, declared_format),
                         false,
                     ),
                 },
@@ -690,15 +690,15 @@ fn compress_inner(
                 CompressionPath::ProviderBaseline {
                     openai_responses: Some(responses),
                     ..
-                } => crate::provider_media::openai_audio_passthrough(body, responses),
-                _ => crate::provider_media::audio_passthrough(body, input.format),
+                } => crate::provider_media::openai_passthrough(body, responses),
+                _ => crate::provider_media::passthrough(body, input.format),
             }),
             false,
         ),
     };
-    let preserve_audio = !passthrough.is_empty();
-    // A text counter can size the envelope but cannot certify the provider's audio tokens.
-    estimator_info.is_exact &= !preserve_audio && !audio_inspection_incomplete;
+    let preserve_media = !passthrough.is_empty();
+    // A text counter can size the envelope but cannot certify the provider's media tokens.
+    estimator_info.is_exact &= !preserve_media && !media_inspection_incomplete;
     let reserved_target = model.and_then(|model| model.reserved_input_target(policy));
     let adjusted = reserved_target
         .filter(|target| Some(*target) != policy.target_tokens)
@@ -761,11 +761,11 @@ fn compress_inner(
         path,
         &deadline,
         reserved_target == Some(0),
-        protect_workflow || preserve_audio,
+        protect_workflow || preserve_media,
         planned_originals,
         publish_text_originals,
     )?;
-    if !redact_only && !preserve_audio {
+    if !redact_only && !preserve_media {
         apply_output_encoding(
             &mut output,
             format,

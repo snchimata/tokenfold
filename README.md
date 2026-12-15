@@ -1151,8 +1151,23 @@ training data, and limitations.
 
 ### Local worksheet and document tools
 
-Build with `cargo build --locked -p tokenfold-cli --features docs`. Both
-commands run offline. Use a trusted workbook and private output paths:
+Standard builds include offline document inspection. Pass a provider request on stdin:
+
+```sh
+tokenfold inspect-documents < request.json
+tokenfold inspect-documents --pages 5 --pages 2 --tokens-per-page 800 < request.json
+```
+
+The second example assumes two documents. Supply one page count per
+document in request order and your own estimated tokens per page, or omit
+both options to get counts only. The report counts document parts in
+Chat, Responses, Messages and Gemini JSON without fetching, decoding,
+rewriting or printing file contents. PDF classification uses declared
+metadata or filename, not file inspection. A file ID alone counts as a
+document, not a confirmed PDF. Estimates are not provider usage.
+
+To export a worksheet, build with `cargo build --locked -p tokenfold-cli --features docs`. This also
+runs offline. Use a trusted workbook and private output paths:
 
 ```sh
 target/debug/tokenfold sheet-csv --experimental --sheet Records report.xlsx > rows.csv
@@ -1167,19 +1182,6 @@ can appear as serial numbers. It does not recalculate formulas. Unsupported
 workbooks, including macros, external links and formulas in the selected
 sheet, are refused. The input limit is 16 MiB. The lossless folding step
 can restore the CSV byte for byte, not the XLSX.
-
-```sh
-target/debug/tokenfold inspect-documents < request.json
-target/debug/tokenfold inspect-documents --pages 5 --pages 2 --tokens-per-page 800 < request.json
-```
-
-The second example assumes two documents. Supply one page count per
-document in request order and your own estimated tokens per page, or omit
-both options to get counts only. The report counts document parts in
-Chat, Responses, Messages and Gemini JSON without fetching, decoding,
-rewriting or printing file contents. PDF classification uses declared
-metadata or filename, not file inspection. A file ID alone counts as a
-document, not a confirmed PDF. Estimates are not provider usage.
 
 ### Experimental image preparation
 

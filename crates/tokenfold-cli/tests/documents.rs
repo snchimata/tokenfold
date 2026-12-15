@@ -1,10 +1,11 @@
-#![cfg(feature = "docs")]
-
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{Cursor, Write};
+#[cfg(feature = "docs")]
+use std::io::Cursor;
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+#[cfg(feature = "docs")]
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 fn run(root: &Path, args: &[&str], input: &[u8]) -> Output {
@@ -27,8 +28,10 @@ fn run(root: &Path, args: &[&str], input: &[u8]) -> Output {
     child.wait_with_output().unwrap()
 }
 
+#[cfg(feature = "docs")]
 const NOTE: &str = "consolidated maintenance records await warehouse worker confirmation after inventory reconciliation";
 
+#[cfg(feature = "docs")]
 fn workbook(state: &str, last: &str) -> Vec<u8> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -75,6 +78,7 @@ fn workbook(state: &str, last: &str) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
+#[cfg(feature = "docs")]
 #[test]
 fn selected_sheet_round_trips_as_csv_and_refuses_unsafe_inputs_without_partial_output() {
     let root = std::env::temp_dir().join(format!("tf-sheet-{}", std::process::id()));

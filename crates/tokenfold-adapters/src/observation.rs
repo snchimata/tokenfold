@@ -1535,15 +1535,15 @@ enum ProviderPreparationKind<'a> {
     Forwarding(ForwardingScope<'a>),
 }
 
-fn provider_audio_passthrough(
+fn provider_passthrough(
     wire: &Value,
     format: AdapterFormat,
     model_format: InputFormat,
 ) -> Vec<PassthroughMedia> {
     match format {
-        AdapterFormat::OpenAiChat => provider_media::openai_audio_passthrough(wire, false),
-        AdapterFormat::OpenAiResponses => provider_media::openai_audio_passthrough(wire, true),
-        _ => provider_media::audio_passthrough(wire, model_format),
+        AdapterFormat::OpenAiChat => provider_media::openai_passthrough(wire, false),
+        AdapterFormat::OpenAiResponses => provider_media::openai_passthrough(wire, true),
+        _ => provider_media::passthrough(wire, model_format),
     }
 }
 
@@ -1674,7 +1674,7 @@ fn prepare_provider_request(
     if !valid {
         return Err(ProviderError::NotJson);
     }
-    let passthrough = provider_audio_passthrough(&wire, format, model_format);
+    let passthrough = provider_passthrough(&wire, format, model_format);
     let unavailable = |reason, reserve_target| ProviderPreparation {
         passthrough: passthrough.clone(),
         ..unavailable(reason, reserve_target)
@@ -2199,7 +2199,7 @@ fn observe_since(
         _ => InputFormat::Json,
     };
     if known_baseline.is_none() && receipts.route.is_some() {
-        receipts.passthrough = provider_audio_passthrough(&baseline, format, model_format);
+        receipts.passthrough = provider_passthrough(&baseline, format, model_format);
     }
     let model = if let Some(name) = gemini_model {
         models::model_for_id(ModelProvider::Gemini, name)?

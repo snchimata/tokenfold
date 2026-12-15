@@ -48,7 +48,14 @@ fn report(request: &Value, args: &Args) -> Result<Value, &'static str> {
         }
         let parts = match key {
             "contents" => &turn["parts"],
-            "input" if turn["type"] == "function_call_output" => &turn["output"],
+            "input"
+                if matches!(
+                    turn["type"].as_str(),
+                    Some("function_call_output" | "custom_tool_call_output")
+                ) =>
+            {
+                &turn["output"]
+            }
             "input" if !matches!(turn["type"].as_str(), None | Some("message")) => continue,
             _ => &turn["content"],
         };
@@ -172,6 +179,9 @@ mod tests {
                 {"type":"text","text":"file.pdf"}]}]}),
             json!({"input":[{"role":"user","content":[{"type":"input_file","file_url":"https://private/a.PDF?signature=secret"}]},
                 {"type":"function_call_output","output":[{"type":"input_file","file_id":"private"}]}]}),
+            json!({"input":[{"type":"custom_tool_call_output","output":[
+                {"type":"input_file","filename":"private.pdf"},
+                {"type":"input_file","file_id":"opaque"}]}]}),
             json!({"contents":[{"parts":[{"inlineData":{"mimeType":"application/pdf","data":"opaque"}},
                 {"file_data":{"mime_type":"text/plain","file_uri":"private"}},
                 {"fileData":{"mimeType":"image/png","fileUri":"private"}},

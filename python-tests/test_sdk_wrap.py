@@ -482,7 +482,7 @@ class TestProviderWrappers(unittest.TestCase):
                 self.assertEqual(len(source.sent), 1)
 
     def test_responses_custom_tool_output_patches_only_text(self):
-        source = SyncResponses()
+        source, receipts = SyncResponses(), []
         custom = {"type": "custom_tool_call", "id": "ctc_keep", "call_id": "custom-one",
                   "name": "lookup", "input": "opaque grammar"}
         function = {"type": "function_call", "call_id": "function-two",
@@ -494,7 +494,7 @@ class TestProviderWrappers(unittest.TestCase):
                           {"type": "custom_tool_call_output", "id": "ctco_keep", "call_id": "custom-one",
                            "output": [{"type": "input_text", "text": ORIGINAL}, file]}]}
         with Tokenfold() as tf:
-            wrapped = tf.wrap(source, protocol="openai_responses")
+            wrapped = tf.wrap(source, protocol="openai_responses", on_receipt=receipts.append)
             sent = wrapped.responses.create(**args)
             self.assertEqual(len(source.sent), 1)
             self.assertIs(source.sent[0], sent)
@@ -503,6 +503,11 @@ class TestProviderWrappers(unittest.TestCase):
             self.assertEqual(sent["input"][2]["output"], PATCHED)
             self.assertEqual(sent["input"][3]["output"][0]["text"], PATCHED)
             self.assertIs(sent["input"][3]["output"][1], file)
+            document, = receipts[0]["passthrough"]
+            self.assertEqual(document, {
+                "kind": "document", "path": "/input/3/output/1",
+                "token_count": {"basis": "unavailable", "tokens": None},
+            })
             self.assertEqual(sent["input"][3]["id"], "ctco_keep")
             self.assertEqual(sent["input"][3]["call_id"], "custom-one")
             self.assertEqual(sent["previous_response_id"], "resp_keep")

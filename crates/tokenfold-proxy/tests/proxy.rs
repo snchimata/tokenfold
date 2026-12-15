@@ -4379,24 +4379,29 @@ fn compress_route_explicit_shape_selects_each_provider_without_forwarding() {
             fixture["name"]
         );
     }
-    let responses_audio = r#"{"model":"gpt-4o","messages":[],"input":[
+    let responses_media = r#"{"model":"gpt-4o","messages":[],"input":[
         {"type":"message","role":"user","content":[
-            { "type":"input_audio", "input_audio":{"data":"QQ\u003d\u003d","format":"wav"} }
+            { "type":"input_audio", "input_audio":{"data":"QQ\u003d\u003d","format":"wav"} },
+            { "type":"input_file", "file_id":"opaque-file" }
         ]}
     ]}"#;
     let request = serde_json::json!({
         "shape": "openai_responses",
-        "content": responses_audio,
+        "content": responses_media,
         "target_tokens": 4000
     });
     let (status, result) = submit(request.clone());
     assert_eq!(status, 200, "{result}");
-    assert_eq!(result["content"], responses_audio);
+    assert_eq!(result["content"], responses_media);
     assert_eq!(
         result["report"]["passthrough"],
         serde_json::json!([{
             "kind":"audio",
             "path":"/input/0/content/0",
+            "token_count":{"basis":"unavailable","tokens":null}
+        },{
+            "kind":"document",
+            "path":"/input/0/content/1",
             "token_count":{"basis":"unavailable","tokens":null}
         }]),
         "the local baseline must use the explicit Responses shape before budget admission"
@@ -4418,11 +4423,11 @@ fn compress_route_explicit_shape_selects_each_provider_without_forwarding() {
     }
     let (status, bypass) = submit_with_mode(request, true);
     assert_eq!(status, 200, "{bypass}");
-    assert_eq!(bypass["content"], responses_audio);
+    assert_eq!(bypass["content"], responses_media);
     assert_eq!(bypass["report"]["bypass"]["reason"], "client_bypass");
     assert_eq!(
         bypass["report"]["passthrough"], result["report"]["passthrough"],
-        "a bypass still needs the explicit Responses shape for audio accounting"
+        "a bypass still needs the explicit Responses shape for media accounting"
     );
     assert_eq!(bypass["report"]["estimator"]["is_exact"], false);
 

@@ -260,6 +260,21 @@ test('typed Gemini preparation keeps already-compact objects and matches the nat
   assert.deepEqual(JSON.parse(serialized.output), body);
 });
 
+test('raw Gemini document parts stay opaque and cannot certify a hard budget', async () => {
+  const request = '{ "contents": [{"role":"user","parts":[{"fileData":{"mimeType":"application/pdf","fileUri":"gs://fixture/private-file"}}]}] }';
+  const options = { protocol: 'gemini_generate' };
+  const decision = await tf.prepareRequestJson(request, options);
+  assert.equal(decision.output, request);
+  assert.equal(decision.exact, false);
+  assert.deepEqual(decision.receipt.passthrough, [{
+    kind: 'document', path: '/contents/0/parts/0', token_count: { basis: 'unavailable', tokens: null },
+  }]);
+  assert.doesNotMatch(JSON.stringify(decision.receipt), /private-file/);
+  await assert.rejects(tf.prepareRequestJson(request, { ...options, targetTokens: 4000, requireTarget: true }),
+    error => error instanceof tf.BudgetError && error.code === 'unknown' &&
+      !JSON.stringify(error.receipt).includes('private-file'));
+});
+
 test('public raw Gemini preparation commits only the verified JSON bytes', async () => {
   const [{ call, expected }] = JSON.parse(readFileSync(new URL('gemini.json', fixtureRoot), 'utf8'));
   const options = { protocol: 'gemini_generate' };

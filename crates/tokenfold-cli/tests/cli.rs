@@ -2215,7 +2215,7 @@ fn main() {
     for (name, enabled) in [
         ("prepare-images", cfg!(feature = "image-resize")),
         ("sheet-csv", cfg!(feature = "docs")),
-        ("inspect-documents", cfg!(feature = "docs")),
+        ("inspect-documents", true),
     ] {
         std::fs::copy(&binary, first.join(executable(name))).unwrap();
         let output = command().args([name, "--help"]).output().unwrap();

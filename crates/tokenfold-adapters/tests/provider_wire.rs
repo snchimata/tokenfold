@@ -1641,6 +1641,57 @@ fn responses_audio_uses_the_selected_route_instead_of_an_unrelated_messages_arra
 }
 
 #[test]
+fn opaque_documents_keep_wire_bytes_and_prevent_false_budget_guarantees() {
+    for (protocol, wire, path) in [
+        (
+            "openai_chat",
+            r#"{"model":"gpt-4o","messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:application/pdf;base64,private"}}]}]}"#,
+            "/messages/0/content/0",
+        ),
+        (
+            "openai_responses",
+            r#"{"model":"gpt-4o","input":[{"type":"message","role":"user","content":[{"type":"input_file","file_url":"https:\/\/example.invalid/private"}]}]}"#,
+            "/input/0/content/0",
+        ),
+        (
+            "openai_responses",
+            r#"{"model":"gpt-4o","input":[{"type":"custom_tool_call_output","call_id":"a","output":[{"type":"input_file","file_id":"private"}]}]}"#,
+            "/input/0/output/0",
+        ),
+        (
+            "anthropic_messages",
+            r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"document","source":{"type":"file","file_id":"private"}}]}]}]}"#,
+            "/messages/0/content/0/content/0",
+        ),
+        (
+            "gemini_generate",
+            r#"{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"application/pdf","data":"private"}},{"functionResponse":{"name":"x","response":{"type":"document"}}}]}]}"#,
+            "/contents/0/parts/0",
+        ),
+        (
+            "gemini_generate",
+            r#"{"contents":[{"role":"user","parts":[{"file_data":{"mime_type":"TEXT/plain","file_uri":"gs://private"}}]}]}"#,
+            "/contents/0/parts/0",
+        ),
+    ] {
+        let expected = json!([{"kind":"document","path":path,"token_count":{"basis":"unavailable","tokens":null}}]);
+        let reply = native_request(protocol, wire, json!({}));
+        assert_eq!(reply["output"], wire, "{protocol}: {reply}");
+        assert_eq!(reply["receipt"]["passthrough"], expected);
+        assert_eq!(reply["exact"], false);
+        let hard = native_request(
+            protocol,
+            wire,
+            json!({"target_tokens":4000,"require_target":true}),
+        );
+        assert_eq!(hard["error"]["code"], "unknown", "{protocol}: {hard}");
+        assert_eq!(hard["error"]["receipt"]["passthrough"], expected);
+        assert!(hard.get("output").is_none());
+        assert!(!hard.to_string().contains("private"));
+    }
+}
+
+#[test]
 fn gemini_receipt_lists_audio_parts_but_not_images_or_tool_payloads() {
     let wire = r#"{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"audio/wav","data":"AQID"}},{"fileData":{"mimeType":"audio/mpeg","fileUri":"gs://fixture/opaque"}},{"inlineData":{"mimeType":"image/png","data":"ignored"}},{"functionResponse":{"name":"fake","response":{"type":"audio"}}}]}]}"#;
     let reply = native_request("gemini_generate", wire, json!({}));
