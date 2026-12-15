@@ -243,6 +243,17 @@ assert result("test expected ... ok\\n" + summary)
 assert not result("test other ... ok\\n" + summary)
 assert not result("test result: ok. 0 passed; 0 failed; 0 ignored;")
 assert not result("test expected ... ok")
+
+# A failed concurrent round must fail qualification even if later rounds pass.
+from unittest.mock import patch
+calls = []
+def record(command, names, threads=1):
+    calls.append((names, threads))
+    return len(calls) != 2
+main = runner["main"]
+with patch.dict(main.__globals__, check=record), patch.object(os, "name", "nt"), patch.object(sys, "argv", ["probe"]):
+    assert not main()
+assert calls == [(runner["PROXY"], 1)] + [(runner["REFUSALS"], 2)] * 10 + [(runner["SDK"], 1)]
 `;
   execFileSync(process.platform === "win32" ? "python" : "python3",
     ["-I", "-c", probe, fileURLToPath(script)]);

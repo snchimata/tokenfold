@@ -75,7 +75,12 @@ def main():
         return passed
 
     cargo = ["cargo", "test", "--locked", "-j", "1", "-p"]
-    transport = check([*cargo, "tokenfold-proxy", "--test", "proxy", "--"], PROXY)
+    proxy_tests = [*cargo, "tokenfold-proxy", "--test", "proxy", "--"]
+    transport = check(proxy_tests, PROXY)
+    if os.name == "nt":
+        # Exercise the debug build under the same concurrency as the Windows release.
+        for _ in range(10):
+            transport &= check(proxy_tests, REFUSALS, threads=2)
     sdk = check([*cargo, "tokenfold-adapters", "--test", "select_runtime", "--"], SDK)
     return transport and sdk
 
