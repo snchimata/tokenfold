@@ -58,6 +58,23 @@ def check_version(path, version, cwd, env):
         raise ValueError(f"incorrect installed {path.name} version")
 
 
+def verify_folded_upgrade(cli, old_cli, root, env):
+    source = (ROOT / "examples" / "toon_metrics.json").read_bytes()
+    expected = json.loads(source, object_pairs_hook=tuple)
+    for writer, flags in ((old_cli, []), (cli, ["--representation", "folded"])):
+        folded = subprocess.run([writer, "compress", "--format", "json", *flags],
+                                input=source, cwd=root, env=env, capture_output=True,
+                                timeout=30, check=True).stdout
+        if len(json.loads(folded)["__tf_rows__"]) != 120:
+            raise ValueError("expected 120 folded rows")
+        for reader in (cli, old_cli):
+            decoded = subprocess.run([reader, "decode", "-"], input=folded, cwd=root, env=env,
+                                     capture_output=True, timeout=30, check=True).stdout
+            if json.loads(decoded, object_pairs_hook=tuple) != expected:
+                raise ValueError("native upgrade or rollback changed ordered JSON")
+    print("Verified 120 folded rows from both native writers with both readers")
+
+
 def verify_retrieval(cli, old_cli, root, env, store, original):
     def check(data):
         reference = hashlib.sha256(data).hexdigest()
@@ -184,6 +201,7 @@ def rehearsal(artifact, target, previous=None):
                     or any(file_state(path) != original for path, original in prior.items())):
                 raise ValueError("upgrade changed the prior release or private state")
             check_version(old_cli, previous[0][1:], root, env)
+            verify_folded_upgrade(cli, old_cli, root, env)
             verify_retrieval(cli, old_cli, root, env, store, original)
             print(f"{target}: verified namespace isolation and exact retrieval after upgrade and rollback")
             print(f"{target}: {previous[0]} CLI and private state preserved on bad checksum, upgrade and reinstall")
