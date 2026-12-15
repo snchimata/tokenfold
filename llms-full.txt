@@ -3183,6 +3183,11 @@ bytes, including line endings. In the CLI, opt in with `--enable <id>` and
 recover with `tokenfold decode`. SDK `disable=["native_folds"]` or CLI
 `--disable native_folds` disables all five, including `search_fold` and `table_fold`.
 
+With `--enable line_runs --experimental`, newline-terminated output can use
+`__tf_lines1__`: each complete line follows its occurrence count in input order.
+Use a decoder that supports this frame before opting in. Without experimental
+mode, `line_runs` keeps the original dictionary format.
+
 For lossless tables use `compressors=["table_fold"]` or `--enable table_fold`.
 Repeated long cells are stored once in the output dictionary. All rows,
 quoting, alignment, and delimiters are restored exactly without a store.

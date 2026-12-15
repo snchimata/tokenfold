@@ -6168,6 +6168,27 @@ fn golden_terminal_cleanup_restores_shell_output() {
 }
 
 #[test]
+fn experimental_line_counts_keep_paths_and_restore_order() {
+    let line = "src/jobs/reader.rs:17: retry\n";
+    let raw = format!("{}ok\n{}", line.repeat(12), line.repeat(4));
+    let mut args = vec!["compress", "--format", "command", "--enable", "line_runs"];
+    let legacy = run_stdin(&args, raw.as_bytes());
+    assert!(legacy.status.success());
+    assert!(legacy.stdout.starts_with(b"__tf_nativefold1__\n"));
+    args.push("--experimental");
+    let folded = run_stdin(&args, raw.as_bytes());
+    assert!(folded.status.success());
+    assert_eq!(
+        folded.stdout,
+        format!("__tf_lines1__\nLine counts:\n12x {line}1x ok\n4x {line}").as_bytes()
+    );
+    assert_eq!(
+        run_stdin(&["decode"], &folded.stdout).stdout,
+        raw.as_bytes()
+    );
+}
+
+#[test]
 fn golden_reversible_generic_json_cli_offloads_only_admitted_strings() {
     use serde_json::{Value, json};
     use tokenfold_core::retrieval_store::{

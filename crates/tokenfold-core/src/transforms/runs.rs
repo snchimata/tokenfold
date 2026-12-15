@@ -8,11 +8,13 @@ use serde::{Deserialize, Serialize};
 use crate::{TokenFoldError, modes::TransformId};
 
 pub(crate) const HEADER: &str = "__tf_nativefold1__\n";
+const LINES: &str = "__tf_lines1__\nLine counts:\n";
 const SHORT_SGR: &str = "__tf_sgr2__\n";
 const SGR: &str = "__tf_sgr1__\n";
 
 pub(crate) fn is_frame(input: &[u8]) -> bool {
     input.starts_with(HEADER.as_bytes())
+        || input.starts_with(LINES.as_bytes())
         || input.starts_with(SGR.as_bytes())
         || input.starts_with(SHORT_SGR.as_bytes())
 }
@@ -52,7 +54,12 @@ pub(crate) fn fold_checked(
         TransformId::TerminalCleanup => fold_controls(input, &expired, experimental),
         TransformId::TableFold => fold_table(input, &expired),
         TransformId::PathFold => fold_paths(input, &expired),
-        TransformId::LineRuns => fold_runs(input, input.split_inclusive('\n'), &expired),
+        TransformId::LineRuns => fold_runs(
+            input,
+            input.split_inclusive('\n'),
+            experimental && input.ends_with('\n'),
+            &expired,
+        ),
         TransformId::StanzaRuns => {
             let mut lines = input.split_inclusive('\n').peekable();
             let mut end = 0;
@@ -75,7 +82,7 @@ pub(crate) fn fold_checked(
                 }
                 (end > start).then(|| &input[start..end])
             });
-            fold_runs(input, stanzas, &expired)
+            fold_runs(input, stanzas, false, &expired)
         }
         _ => unreachable!("not a native text fold"),
     }
@@ -369,6 +376,7 @@ fn fold_paths(input: &str, expired: &impl Fn() -> bool) -> Option<String> {
 fn fold_runs<'a>(
     input: &'a str,
     units: impl Iterator<Item = &'a str>,
+    counted: bool,
     expired: &impl Fn() -> bool,
 ) -> Option<String> {
     let mut parts = Vec::new();
@@ -376,6 +384,7 @@ fn fold_runs<'a>(
     let mut indices = HashMap::new();
     let mut offset = 0;
     let mut inline_from = 0;
+    let mut lines = counted.then(|| String::from(LINES));
     let mut units = units.peekable();
     while let Some(unit) = units.next() {
         if expired() {
@@ -388,6 +397,13 @@ fn fold_runs<'a>(
             }
             units.next();
             count += 1;
+        }
+        if let Some(frame) = &mut lines {
+            use std::fmt::Write;
+            write!(frame, "{count}x {unit}").unwrap();
+            if frame.len() >= input.len() {
+                lines = None;
+            }
         }
         let next = offset + unit.len() * count;
         if count > 1 {
@@ -402,6 +418,9 @@ fn fold_runs<'a>(
     }
     if expired() {
         return None;
+    }
+    if let Some(frame) = lines {
+        return Some(frame);
     }
     if dictionary.is_empty() {
         return Some(input.into());
@@ -460,16 +479,6 @@ pub(crate) fn unfold_checked(
     if let Some(body) = frame.strip_prefix(SHORT_SGR) {
         return unfold_sgr::<3>(body, limit, expired);
     }
-    let body = frame.strip_prefix(HEADER).ok_or_else(invalid)?;
-    let Some((dictionary, parts)): Option<(Vec<String>, Vec<DecodedPart>)> =
-        super::json::read_json_checked(body.as_bytes(), &mut expired).map_err(|_| invalid())?
-    else {
-        return Ok(None);
-    };
-    if dictionary.is_empty() || parts.is_empty() || dictionary.iter().any(|entry| entry.is_empty())
-    {
-        return Err(invalid());
-    }
     let mut bytes = Vec::new();
     let fits = |before: usize, additional: usize| {
         before
@@ -492,6 +501,37 @@ pub(crate) fn unfold_checked(
         }
         true
     };
+    if let Some(body) = frame.strip_prefix(LINES) {
+        if !body.ends_with('\n') || body.contains('\0') {
+            return Err(invalid());
+        }
+        for row in body.split_inclusive('\n') {
+            let (n, line) = row.split_once("x ").ok_or_else(invalid)?;
+            if n.starts_with('0') || !n.bytes().all(|c| c.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            let count = n.parse::<usize>().map_err(|_| invalid())?;
+            if count > (limit - bytes.len()) / line.len() {
+                return Ok(None);
+            }
+            for _ in 0..count {
+                if !append(&mut bytes, line.as_bytes(), &mut expired) {
+                    return Ok(None);
+                }
+            }
+        }
+        return Ok((!expired()).then_some(bytes));
+    }
+    let body = frame.strip_prefix(HEADER).ok_or_else(invalid)?;
+    let Some((dictionary, parts)): Option<(Vec<String>, Vec<DecodedPart>)> =
+        super::json::read_json_checked(body.as_bytes(), &mut expired).map_err(|_| invalid())?
+    else {
+        return Ok(None);
+    };
+    if dictionary.is_empty() || parts.is_empty() || dictionary.iter().any(|entry| entry.is_empty())
+    {
+        return Err(invalid());
+    }
     for part in parts {
         if expired() {
             return Ok(None);
@@ -539,6 +579,42 @@ pub(crate) fn unfold_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counted_lines_are_opt_in_and_bounded() {
+        let line = "λ/src/main.rs:18: retry\r\n";
+        let raw = format!("{}ok\n{}", line.repeat(12), line.repeat(4));
+        let fold = |s: &str, exp| fold_checked(s, TransformId::LineRuns, exp, || false).unwrap();
+        let frame = fold(&raw, true);
+        assert_eq!(frame, format!("{LINES}12x {line}1x ok\n4x {line}"));
+        assert!(!fold(&raw, false).starts_with(LINES));
+        assert!(!fold(raw.trim_end(), true).starts_with(LINES));
+        assert_eq!(
+            unfold_checked(&frame, raw.len(), || false)
+                .unwrap()
+                .unwrap(),
+            raw.as_bytes()
+        );
+        assert!(
+            unfold_checked(&frame, raw.len() - 1, || false)
+                .unwrap()
+                .is_none()
+        );
+        for bad in [
+            "", "0x a\n", "01x a\n", "+1x a\n", "2x a", "x \n", "2x \0\n",
+        ] {
+            assert!(unfold_checked(&format!("{LINES}{bad}"), 4096, || false).is_err());
+        }
+        let mut polls = 0;
+        assert!(
+            unfold_checked(&format!("{LINES}9999x \n"), 10000, || {
+                polls += 1;
+                polls > 2
+            })
+            .unwrap()
+            .is_none()
+        );
+    }
 
     #[test]
     fn sibling_paths_share_only_complete_directories() {

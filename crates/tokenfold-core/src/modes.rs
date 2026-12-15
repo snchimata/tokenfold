@@ -303,6 +303,7 @@ pub static ALL_ENTRIES: &[ModeEntry] = &[
     },
     ModeEntry {
         transform_id: TransformId::LineRuns,
+        version: "1.1.0",
         ..NATIVE_TEXT_FOLD
     },
     ModeEntry {
