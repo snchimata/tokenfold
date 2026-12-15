@@ -9,7 +9,7 @@ use super::{
     publish_file, write_stage,
 };
 use crate::errors::TokenFoldError;
-use crate::transforms::redaction::contains_secret;
+use crate::transforms::redaction::contains_storage_secret;
 
 pub(crate) const MAX_VALUE_BYTES: usize = 1024 * 1024;
 const MAX_ENTRIES: usize = 128;
@@ -64,7 +64,7 @@ impl<'a> Handoff<'a> {
         if let Some(key) = &key {
             validate_key(key)?;
         }
-        if contains_secret(value) {
+        if contains_storage_secret(value) {
             return Err(Error::Secret);
         }
         let ttl = ttl.unwrap_or(DEFAULT_TTL_SECONDS);
@@ -235,7 +235,7 @@ fn open_record(path: &Path) -> Result<Option<(Record, BufReader<File>)>, Error> 
 }
 
 fn validate_key(key: &str) -> Result<(), Error> {
-    if contains_secret(key.as_bytes()) {
+    if contains_storage_secret(key.as_bytes()) {
         return Err(Error::Secret);
     }
     if key.is_empty()

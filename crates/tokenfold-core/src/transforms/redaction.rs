@@ -99,7 +99,10 @@ pub fn contains_secret(input: &[u8]) -> bool {
 }
 
 /// Screen escaped keys and values separately, including duplicate keys that a map would discard.
-pub(crate) fn contains_escaped_secret(input: &[u8]) -> bool {
+pub(crate) fn contains_storage_secret(input: &[u8]) -> bool {
+    if contains_secret(input) {
+        return true;
+    }
     if !input.contains(&b'\\') || !input.contains(&b'"') {
         return false;
     }

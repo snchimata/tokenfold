@@ -485,6 +485,11 @@ impl RetrievalStore {
                 return Ok(None);
             }
             validate_store_input(bytes, namespace)?;
+            let producer = strategy(index);
+            if let Some(producer) = &producer {
+                screen_storage_bytes(producer.id.as_bytes())?;
+                screen_storage_bytes(producer.version.as_bytes())?;
+            }
             let hash = hex_sha256(bytes);
             let meta = EntryMeta {
                 version: META_VERSION,
@@ -492,7 +497,7 @@ impl RetrievalStore {
                 ttl_seconds: *ttl_seconds,
                 bytes: bytes.len(),
                 leases: Vec::new(),
-                strategies: strategy(index).into_iter().collect(),
+                strategies: producer.into_iter().collect(),
                 expired_removed_at: None,
             };
             let marker = RetrievalMarker {
@@ -880,6 +885,7 @@ impl RetrievalStore {
         holder: &str,
         retain_for_seconds: u64,
     ) -> Result<Lease, TokenFoldError> {
+        screen_storage_bytes(holder.as_bytes())?;
         if !is_safe_path_component(hash) || !is_safe_path_component(namespace) {
             return Err(TokenFoldError::InvalidInput(format!(
                 "invalid retrieval lease target: hash {hash:?} namespace {namespace:?}"
@@ -1304,12 +1310,18 @@ fn read_all_metadata(
     Ok(Some(out))
 }
 
-pub(crate) fn validate_store_input(bytes: &[u8], namespace: &str) -> Result<(), TokenFoldError> {
-    if redaction::contains_secret(bytes) || redaction::contains_escaped_secret(bytes) {
+fn screen_storage_bytes(bytes: &[u8]) -> Result<(), TokenFoldError> {
+    if redaction::contains_storage_secret(bytes) {
         return Err(TokenFoldError::SafetyViolation(
             "refusing to persist bytes that match a secret-redaction pattern".to_string(),
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn validate_store_input(bytes: &[u8], namespace: &str) -> Result<(), TokenFoldError> {
+    screen_storage_bytes(bytes)?;
+    screen_storage_bytes(namespace.as_bytes())?;
     if !is_safe_path_component(namespace) {
         return Err(TokenFoldError::InvalidInput(format!(
             "invalid retrieval namespace: {namespace:?}"
@@ -3204,6 +3216,45 @@ mod tests {
             );
             assert!(!root.exists(), "{family} caused a filesystem write");
         }
+    }
+
+    #[test]
+    fn secret_metadata_never_reaches_disk() {
+        let root = temp_root("secret_metadata");
+        let store = RetrievalStore::filesystem(&root);
+        let secret = "ghp_synthetic_store_never_a_key";
+        assert!(matches!(
+            store.store(b"safe", secret, None),
+            Err(TokenFoldError::SafetyViolation(_))
+        ));
+        for strategy in [
+            RetrievalStrategy::new(secret, "1"),
+            RetrievalStrategy::new("safe", secret),
+        ] {
+            let entries = [
+                (b"first".as_slice(), "default", None),
+                (b"last".as_slice(), "default", None),
+            ];
+            let result = store.store_batch_with_entry_strategies_until(
+                &entries,
+                None,
+                |i| (i == 1).then(|| strategy.clone()),
+                || false,
+            );
+            assert!(matches!(result, Err(TokenFoldError::SafetyViolation(_))));
+        }
+        assert!(!root.exists());
+        let marker = store.store(b"safe", "default", None).unwrap();
+        let meta = root
+            .join("default")
+            .join(format!("{}.meta.json", marker.hash));
+        let before = std::fs::read(&meta).unwrap();
+        assert!(matches!(
+            store.acquire_lease(&marker.hash, "default", secret, 60),
+            Err(TokenFoldError::SafetyViolation(_))
+        ));
+        assert_eq!(std::fs::read(meta).unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

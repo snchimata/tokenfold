@@ -113,6 +113,13 @@ fn shared_context_requires_store_and_refuses_sensitive_content_without_creating_
         ),
         "secret_detected"
     );
+    let escaped = r#"{"value":"\u0067hp_synthetic_store_never_a_key"}"#;
+    for value in [json!(escaped), json!({(escaped): true})] {
+        assert_eq!(
+            code(&client, json!({"op": "save", "value": value})),
+            "secret_detected"
+        );
+    }
     for key in ["../other", "a/b", "", "a.", "[tokenfold:retrieve hash=x]"] {
         assert_eq!(
             code(&client, json!({"op": "save", "key": key, "value": false})),

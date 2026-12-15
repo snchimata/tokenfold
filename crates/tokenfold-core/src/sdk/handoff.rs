@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 use super::Code;
 use crate::retrieval_store::handoff::{Error, Handoff, MAX_VALUE_BYTES};
-use crate::transforms::redaction::contains_secret;
+use crate::transforms::redaction::contains_storage_secret;
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -57,7 +57,7 @@ fn check_value(value: &Value, depth: usize) -> Result<(), Code> {
         return Err(Code::NotJson);
     }
     match value {
-        Value::String(text) if contains_secret(text.as_bytes()) => {
+        Value::String(text) if contains_storage_secret(text.as_bytes()) => {
             return Err(Code::SecretDetected);
         }
         Value::Number(number)
@@ -74,7 +74,7 @@ fn check_value(value: &Value, depth: usize) -> Result<(), Code> {
         }
         Value::Object(entries) => {
             for (key, value) in entries {
-                if contains_secret(key.as_bytes()) {
+                if contains_storage_secret(key.as_bytes()) {
                     return Err(Code::SecretDetected);
                 }
                 check_value(value, depth + 1)?;
