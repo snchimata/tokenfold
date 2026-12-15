@@ -5665,6 +5665,26 @@ mod tests {
             .unwrap()
             .remove("namespace");
         assert_eq!(run(&native), expected.to_string().as_bytes());
+        let mut discovery = expected["input"].clone();
+        discovery[0]["call_id"] = json!("lookup");
+        discovery[1]["call_id"] = json!("lookup");
+        discovery[1]["output"][1]["text"] =
+            json!(r#"[{"name":"transit","description":"read the fixture"}]"#);
+        let history = |tail: &Value| json!({"input":[discovery[0], discovery[1], tail["input"][0], tail["input"][1]]});
+        let policy = CompressionPolicy::builder()
+            .representation(Representation::Json)
+            .fidelity(Fidelity::Lossless)
+            .proxy_tool_folds()
+            .build()
+            .unwrap();
+        let result = compress_observations(
+            AdapterFormat::OpenAiResponses,
+            history(&native).to_string().as_bytes(),
+            &enabled(),
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(result.bytes, history(&expected).to_string().as_bytes());
         for (path, bad) in [
             ("/input/0/namespace", "other"),
             ("/input/0/status", "failed"),

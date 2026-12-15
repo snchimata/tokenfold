@@ -415,6 +415,17 @@ fn response_item_units<'a>(
                     invalid_tool_json,
                 )?
             };
+            // Already compact discovery results cannot shrink; leave their whole batch inline.
+            if timing
+                && format == InputFormat::Json
+                && selection.compression.proxy_tool_folds()
+                && selection.compression.representation
+                    == Some(tokenfold_core::Representation::Json)
+                && !guard_numbers
+                && json_matches_minified_checked(content.as_bytes(), content.as_bytes(), expired)
+            {
+                return None;
+            }
             let wire = match part {
                 Some(index) => parts.get(index)?.text?,
                 None => wire,
