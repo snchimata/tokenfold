@@ -2,9 +2,14 @@
 use super::runs::path_component;
 use crate::{TokenFoldError, sdk::MAX_RESTORE_BYTES};
 
-pub const HEADER: &str = "Paths (brace expansion v2):\n";
+pub const HEADER: &str = "Exact paths (brace expansion):\n";
+pub(super) const PREVIOUS_HEADER: &str = "Paths (brace expansion v2):\n";
 
-pub fn fold_checked(input: &str, mut expired: impl FnMut() -> bool) -> Option<String> {
+pub fn fold_checked(input: &str, expired: impl FnMut() -> bool) -> Option<String> {
+    encode(input, HEADER, expired)
+}
+
+fn encode(input: &str, header: &str, mut expired: impl FnMut() -> bool) -> Option<String> {
     if expired() || input.len() > MAX_RESTORE_BYTES.min(1 << 20) {
         return None;
     }
@@ -37,7 +42,7 @@ pub fn fold_checked(input: &str, mut expired: impl FnMut() -> bool) -> Option<St
     if dirs < 2 || rows.len() < 4 * dirs {
         return None;
     }
-    let mut frame = format!("{HEADER}{}\n", rows[0].2);
+    let mut frame = format!("{header}{}\n", rows[0].2);
     let end = rows.len() - 2;
     for group in rows[1..end].chunk_by(|a, b| a.0 == b.0) {
         if group.len() == 1 {
@@ -66,6 +71,7 @@ pub fn fold_checked(input: &str, mut expired: impl FnMut() -> bool) -> Option<St
 }
 
 pub(super) fn unfold(
+    header: &str,
     body: &str,
     limit: usize,
     mut expired: impl FnMut() -> bool,
@@ -101,11 +107,11 @@ pub(super) fn unfold(
             raw.push('\n');
         }
     }
-    let frame = fold_checked(&raw, &mut expired);
+    let frame = encode(&raw, header, &mut expired);
     if expired() {
         return Ok(None);
     }
-    if frame.as_deref().and_then(|s| s.strip_prefix(HEADER)) != Some(body) {
+    if frame.as_deref().and_then(|s| s.strip_prefix(header)) != Some(body) {
         return Err(invalid());
     }
     Ok(Some(raw.into_bytes()))
@@ -123,15 +129,27 @@ mod tests {
             .collect::<String>();
         let frame = fold_checked(&raw, || false).unwrap();
         let body = frame.strip_prefix(HEADER).unwrap();
+        let old = format!("{PREVIOUS_HEADER}{body}");
+        assert!(super::super::runs::is_frame(old.as_bytes()));
+        assert_eq!(
+            super::super::runs::unfold_checked(&old, raw.len(), || false)
+                .unwrap()
+                .unwrap(),
+            raw.as_bytes()
+        );
         assert!(body.starts_with("src/alpha/file0.rs\nsrc/alpha/{file1,file2,file3,file4}.rs\n"));
         assert!(body.ends_with("src/beta/file3.rs\nsrc/beta/file4.rs\n"));
         assert_eq!(
-            unfold(body, raw.len(), || false).unwrap().unwrap(),
+            unfold(HEADER, body, raw.len(), || false).unwrap().unwrap(),
             raw.as_bytes()
         );
-        assert!(unfold(body, raw.len() - 1, || false).unwrap().is_none());
-        assert!(unfold(body, raw.len(), || true).unwrap().is_none());
-        assert!(unfold(&body.replace("file2", ".."), raw.len(), || false).is_err());
+        assert!(
+            unfold(HEADER, body, raw.len() - 1, || false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(unfold(HEADER, body, raw.len(), || true).unwrap().is_none());
+        assert!(unfold(HEADER, &body.replace("file2", ".."), raw.len(), || false).is_err());
         for bad in [
             raw.replace("file1", "file0"),
             raw.replace("alpha", ".."),

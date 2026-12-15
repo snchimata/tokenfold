@@ -19,6 +19,7 @@ pub(crate) fn is_frame(input: &[u8]) -> bool {
         || input.starts_with(super::pip::HEADER.as_bytes())
         || input.starts_with(b"Progress v1\nPackages: +")
         || input.starts_with(super::dense_paths::HEADER.as_bytes())
+        || input.starts_with(super::dense_paths::PREVIOUS_HEADER.as_bytes())
         || input.starts_with(PATHS.as_bytes())
         || input.starts_with(LINES.as_bytes())
         || input.starts_with(SGR.as_bytes())
@@ -571,8 +572,13 @@ pub(crate) fn unfold_checked(
         }
         true
     };
-    if let Some(body) = frame.strip_prefix(super::dense_paths::HEADER) {
-        return super::dense_paths::unfold(body, limit, expired);
+    for header in [
+        super::dense_paths::HEADER,
+        super::dense_paths::PREVIOUS_HEADER,
+    ] {
+        if let Some(body) = frame.strip_prefix(header) {
+            return super::dense_paths::unfold(header, body, limit, expired);
+        }
     }
     if let Some(body) = frame.strip_prefix(PATHS) {
         let mut previous = None;
