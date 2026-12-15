@@ -17,6 +17,7 @@ pub(crate) mod log_select;
 pub mod logs;
 pub(crate) mod mixed;
 pub mod pip;
+pub mod progress;
 pub mod record_select;
 pub mod redaction;
 pub(crate) mod runs;

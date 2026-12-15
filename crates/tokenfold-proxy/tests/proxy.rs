@@ -7457,6 +7457,16 @@ fn dense_counts_and_explicit_folds_restore_both_tool_routes() {
     let rich = format!("  \x1b[90m{bar}\x1b[0m \x1b[32m");
     let pip = format!("Collecting fern\n\x1b[?25l{rich}0.0/25.4 kB\x1b[0m \x1b[31m?\x1b[0m eta \x1b[36m-:--:--\x1b[0m\r\x1b[2K{rich}25.4/25.4 kB\x1b[0m \x1b[31m1.7 MB/s\x1b[0m eta \x1b[36m0:00:00\x1b[0m\n\x1b[?25hInstalled fern\n").repeat(3);
     let rust = (20..26).map(|n| format!("\x1b[1m\x1b[91merror[E0425]\x1b[0m\x1b[1m: missing value\x1b[0m\n  \x1b[1m\x1b[94m--> \x1b[0msrc/cart.rs:{n}:7\n   \x1b[1m\x1b[94m|\x1b[0m\n\x1b[1m\x1b[94m{n}\x1b[0m \x1b[1m\x1b[94m|\x1b[0m     let x = price;\n   \x1b[1m\x1b[94m|\x1b[0m             \x1b[1m\x1b[91m^^^^^\x1b[0m\n")).collect::<String>();
+    let mut progress = String::from("Packages: +120\n");
+    for i in 1..=20 {
+        progress.push_str(&format!(
+            "\rProgress: resolved 120, reused {}, downloaded {}, added {}",
+            i * 2,
+            i * 4,
+            i * 6
+        ));
+    }
+    progress.push_str(", done\n");
     let other_theme = rust.replacen("[91m", "[93m", 1);
     let interrupted = pip.replacen("0.0/", "2.0/", 1);
     for (args, counts, braces, styles) in [
@@ -7487,6 +7497,11 @@ fn dense_counts_and_explicit_folds_restore_both_tool_routes() {
                 tokenfold_core::transforms::pip::HEADER,
             ));
             cases.push((interrupted.as_str(), false, ""));
+            cases.push((
+                progress.as_str(),
+                args.is_empty(),
+                tokenfold_core::transforms::progress::HEADER,
+            ));
             cases.push((
                 rust.as_str(),
                 args.is_empty(),

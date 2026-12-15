@@ -3653,7 +3653,10 @@ fn tool_result_format(
     // fall back to ordinary runs, and incomplete lines stay inline.
     if compression.proxy_tool_folds() {
         let lead = &content[..sample.len()];
-        let terminal = lead.contains("\x1b[?25l") || lead.starts_with("\x1b[1m\x1b[9");
+        let terminal = (lead.starts_with("Packages: +")
+            && lead.contains("\n\rProgress: resolved "))
+            || lead.contains("\x1b[?25l")
+            || lead.starts_with("\x1b[1m\x1b[9");
         let mut previous = "";
         let mut count = 0;
         let eligible = terminal
@@ -4388,7 +4391,11 @@ fn splice_unit(
         .unwrap_or(compression);
     // Only the terminal parser may fold controls. A dictionary frame here must
     // come from validated terminal spans, never the generic line fallback.
-    let terminal = line_recipe && item.content.contains('\x1b');
+    let terminal = line_recipe
+        && (item.content.contains('\x1b')
+            || (automatic
+                && item.content.starts_with("Packages: +")
+                && item.content.contains('\r')));
     let mut terminal_policy;
     let policy = if terminal {
         if !policy.terminal_cleanup_enabled() || format != InputFormat::CommandOutput {
@@ -4406,7 +4413,8 @@ fn splice_unit(
         replacement.len() < item.content.len()
             && (!automatic
                 || if terminal
-                    && replacement.ends_with(tokenfold_core::transforms::rust_diagnostics::FOOTER)
+                    && (replacement.ends_with(tokenfold_core::transforms::rust_diagnostics::FOOTER)
+                        || replacement.starts_with(tokenfold_core::transforms::progress::HEADER))
                 {
                     replacement.len() <= item.content.len() - item.content.len() / 4
                 } else {

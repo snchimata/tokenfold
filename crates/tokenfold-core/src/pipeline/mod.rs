@@ -2124,6 +2124,7 @@ fn apply_single_transform(
                 return Ok(
                     transforms::rust_diagnostics::fold_checked(text, || deadline.expired())
                         .or_else(|| transforms::pip::fold_pip_checked(text, || deadline.expired()))
+                        .or_else(|| transforms::progress::fold_checked(text, || deadline.expired()))
                         .map_or_else(|| bytes.to_vec(), String::into_bytes),
                 );
             }

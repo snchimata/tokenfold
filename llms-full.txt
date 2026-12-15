@@ -1106,12 +1106,14 @@ new check.
 
 With the default compressor settings, OpenAI Responses and Anthropic Messages
 can compact repeated tool-output lines, complete two-state pip download bars,
-and supported colorized Rust compiler diagnostics.
+complete package progress updates and supported colorized Rust compiler diagnostics.
 The proxy looks for at least three adjacent identical nonblank lines or a supported
 terminal pattern in the first 16 KiB. It requires newline-terminated text, exact
-restoration and at least 50% byte savings on the tool text (25% for Rust
+restoration and at least 50% byte savings on the tool text (25% for package updates and Rust
 diagnostics, which retain all visible text with a [rustc colors v1] trailer). Counts use
-`__tf_lines1__` and progress uses `Pip output (terminal v1):`. All are inline;
+`__tf_lines1__` and pip uses `Pip output (terminal v1):`. For complete `Packages: +N` redraws,
+`Progress v1` preserves the first and final updates and omits the unchanged
+resolved count from intermediate updates. All are inline;
 no retrieval store is needed. Custom compressor selections, explicit disables,
 folded representation and stabilization bypass this automatic policy.
 Use `--disable native_folds` to opt out of automatic tool-text folding.
