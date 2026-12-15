@@ -95,7 +95,10 @@ fn fold_controls(input: &str, expired: &impl Fn() -> bool) -> Option<String> {
         first.get_or_insert(span.start);
         if let Some(previous) = pending.take() {
             let gap = &input[previous.end..span.start];
-            if gap.is_empty() || redraw && gap.chars().all(|c| matches!(c, ' ' | '━' | '█')) {
+            let show_cursor = matches!(gap, "\n" | "\r\n") && &input[span.clone()] == "\x1b[?25h";
+            if gap.is_empty()
+                || redraw && (show_cursor || gap.chars().all(|c| matches!(c, ' ' | '━' | '█')))
+            {
                 pending = Some(previous.start..span.end);
                 return;
             }

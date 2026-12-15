@@ -1470,7 +1470,9 @@ fn terminal_redraw_preserves_each_progress_value_and_rejects_other_erases() {
     let bar = "█".repeat(48);
     let original: String = (0..32)
         .map(|id| {
-            format!("\x1b[90m{bar}\x1b[0m step {id}\r\x1b[2K\x1b[90m{bar}\x1b[0m done {id}\n")
+            format!(
+                "\x1b[90m{bar}\x1b[0m step {id}\r\x1b[2K\x1b[90m{bar}\x1b[0m done {id}\n\x1b[?25h"
+            )
         })
         .collect();
     let mut call = json!({"input":{"kind":"text","text":original},
