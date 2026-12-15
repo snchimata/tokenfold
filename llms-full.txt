@@ -1104,8 +1104,8 @@ record and `/health`, even when the package versions match. Older launchers reta
 their previous behavior. Update both binaries and restart the proxy to use the
 new check.
 
-For lossless OpenAI Responses tool outputs, the following explicit proxy
-flags also opt into mixed text and log folding. Use both flags on the
+For lossless OpenAI Responses and Anthropic Messages tool results, these proxy
+flags opt into mixed text and log folding. Use both flags on the
 proxy process; a config or environment allowlist alone does not opt in.
 
 ```sh
@@ -1114,6 +1114,8 @@ tokenfold-proxy --representation folded --compressors mixed_sections,log_field_f
 
 All four IDs must remain allowed because a mixed frame can contain both
 JSON and log folds. Disabling any one turns off this mixed-text path.
+Repeated lines in source code, patches, tables, markup and configuration
+can use the same fold. It does not remove function bodies or summarize text.
 The allowlist still restricts other routes. The model sees the folded
 text; the local inverse must recover the exact original bytes. This is
 not a guarantee of equal model answers or of token savings on every input.
