@@ -3653,7 +3653,7 @@ fn tool_result_format(
     // fall back to ordinary runs, and incomplete lines stay inline.
     if compression.proxy_tool_folds() {
         let lead = &content[..sample.len()];
-        let terminal = lead.contains("\x1b[?25l");
+        let terminal = lead.contains("\x1b[?25l") || lead.starts_with("\x1b[1m\x1b[9");
         let mut previous = "";
         let mut count = 0;
         let eligible = terminal
@@ -4405,12 +4405,18 @@ fn splice_unit(
     let proof = |replacement: &str| {
         replacement.len() < item.content.len()
             && (!automatic
-                || (replacement.len() <= item.content.len() / 2
-                    && if terminal {
-                        replacement.starts_with(tokenfold_core::transforms::pip::HEADER)
-                    } else {
-                        replacement.starts_with("__tf_lines1__\nLine counts:\n")
-                    }))
+                || if terminal
+                    && replacement.ends_with(tokenfold_core::transforms::rust_diagnostics::FOOTER)
+                {
+                    replacement.len() <= item.content.len() - item.content.len() / 4
+                } else {
+                    replacement.len() <= item.content.len() / 2
+                        && if terminal {
+                            replacement.starts_with(tokenfold_core::transforms::pip::HEADER)
+                        } else {
+                            replacement.starts_with("__tf_lines1__\nLine counts:\n")
+                        }
+                })
             && (!line_recipe
                 || terminal
                 || replacement.starts_with("__tf_lines1__\n")

@@ -20,6 +20,7 @@ pub mod pip;
 pub mod record_select;
 pub mod redaction;
 pub(crate) mod runs;
+pub mod rust_diagnostics;
 pub(crate) mod scalar_array;
 pub mod schema;
 pub mod search;

@@ -804,11 +804,13 @@ their previous behavior. Update both binaries and restart the proxy to use the
 new check.
 
 With the default compressor settings, OpenAI Responses and Anthropic Messages
-can compact repeated tool-output lines and complete two-state pip download bars.
+can compact repeated tool-output lines, complete two-state pip download bars,
+and supported colorized Rust compiler diagnostics.
 The proxy looks for at least three adjacent identical nonblank lines or a supported
-redraw in the first 16 KiB. It requires newline-terminated text, at least 50%
-byte savings on the tool text and exact restoration. Counts use
-`__tf_lines1__` and progress uses `Pip output (terminal v1):`. Both are inline;
+terminal pattern in the first 16 KiB. It requires newline-terminated text, exact
+restoration and at least 50% byte savings on the tool text (25% for Rust
+diagnostics, which retain all visible text with a [rustc colors v1] trailer). Counts use
+`__tf_lines1__` and progress uses `Pip output (terminal v1):`. All are inline;
 no retrieval store is needed. Custom compressor selections, explicit disables,
 folded representation and stabilization bypass this automatic policy.
 Use `--disable native_folds` to opt out of automatic tool-text folding.

@@ -2122,7 +2122,8 @@ fn apply_single_transform(
             let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
             if id == TransformId::TerminalCleanup && policy.proxy_tool_folds() {
                 return Ok(
-                    transforms::pip::fold_pip_checked(text, || deadline.expired())
+                    transforms::rust_diagnostics::fold_checked(text, || deadline.expired())
+                        .or_else(|| transforms::pip::fold_pip_checked(text, || deadline.expired()))
                         .map_or_else(|| bytes.to_vec(), String::into_bytes),
                 );
             }
