@@ -31,9 +31,13 @@ qualification; use an immutable image digest when available.
 
 The manual release rehearsal includes local-only image smoke jobs on native
 amd64 and arm64 runners. They use the same run's verified paired archives, not
-another Cargo build, and do not push an image. In addition to bridge, health
-and authorization checks, a separate native Linux host-network run binds both
-the proxy and a mock HTTPS upstream to ephemeral `127.0.0.1` ports. It rejects
+another Cargo build, and do not push an image. Each job checks the Buildx
+config digest (or OCI index digest on containerd when the config digest is
+absent) against the tested image ID and records a hash of the build provenance.
+This local check is not a signed registry attestation.
+
+A separate native Linux host-network run binds the proxy and a mock HTTPS
+upstream to ephemeral `127.0.0.1` ports. It rejects
 the mock's private CA before forwarding an HTTP request, then mounts only the
 public CA certificate and verifies one successful request. This exercises
 outbound HTTPS against a loopback mock, not live-provider TLS or the provenance
@@ -106,7 +110,7 @@ docker compose -f examples/docker-compose.yml up -d
 ```
 
 Choose the HTTPS provider origin you intend to use. The token must contain
-1–1024 visible ASCII characters without spaces; generate a long random token.
+1â€“1024 visible ASCII characters without spaces; generate a long random token.
 The example publishes `127.0.0.1:8787` on the host and uses a named volume
 for `/data`. The container must bind `0.0.0.0:8787` for port forwarding, so
 the proxy requires `TOKENFOLD_PROXY_TOKEN` on non-loopback requests. Clients

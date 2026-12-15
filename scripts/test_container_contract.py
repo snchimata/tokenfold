@@ -1,4 +1,6 @@
 import http.client
+import json
+import subprocess
 import pathlib
 import ssl
 import sys
@@ -11,6 +13,30 @@ from unittest.mock import patch
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 class ContainerContract(unittest.TestCase):
+    def test_buildx_metadata_binds_the_tested_config_or_oci_index(self):
+        smoke = (ROOT / 'scripts/smoke-container.sh').read_text()
+        check = smoke.split("$image_id\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        image, other = ('sha256:' + c * 64 for c in 'ab')
+        descriptor = {'mediaType': 'application/vnd.oci.image.index.v1+json', 'digest': image}
+        build = {'containerimage.digest': image,
+                 'buildx.build.provenance': {'buildType': 'https://mobyproject.org/buildkit@v1'}}
+        with tempfile.TemporaryDirectory() as scratch:
+            path = pathlib.Path(scratch) / 'metadata.json'
+            for fields, ok in [
+                ({'containerimage.config.digest': other, 'containerimage.digest': other}, False),
+                ({'containerimage.config.digest': image, 'containerimage.digest': other}, True),
+                ({'containerimage.descriptor': descriptor}, True),
+                ({'containerimage.descriptor': descriptor, 'containerimage.config.digest': other}, False),
+                ({'containerimage.descriptor': dict(descriptor, digest=other)}, False),
+                ({'containerimage.descriptor': descriptor, 'buildx.build.provenance': {}}, False),
+                ({}, False),
+            ]:
+                with self.subTest(fields=fields):
+                    path.write_text(json.dumps({**build, **fields}))
+                    result = subprocess.run([sys.executable, '-I', '-c', check, str(path), image],
+                                            capture_output=True)
+                    self.assertEqual(result.returncode == 0, ok, result.stderr)
+
     def test_image_smoke_requires_pre_http_tls_refusal_and_scoped_ca_success(self):
         import smoke_container_https as smoke
 

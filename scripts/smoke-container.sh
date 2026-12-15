@@ -83,16 +83,23 @@ test "$image_id" = "$(docker image inspect --format '{{.Id}}' "$image")"
 for binary in tokenfold tokenfold-proxy; do
     docker cp "$name:/usr/local/bin/$binary" - | tar -xO | cmp "$context/$binary" -
 done
-echo "Verified image config: $image_id"
+echo "Verified image ID: $image_id"
 if [[ -n ${TOKENFOLD_BUILD_METADATA:-} ]]; then
     python3 - "$TOKENFOLD_BUILD_METADATA" "$image_id" <<'PY'
 import hashlib, json, re, sys
 with open(sys.argv[1], "rb") as stream:
     build = json.load(stream)
-config = build["containerimage.config.digest"]
 digest = build["containerimage.digest"]
 predicate = build["buildx.build.provenance"]
-if config != sys.argv[2] or not re.fullmatch("sha256:[a-f0-9]{64}", digest):
+# Containerd can identify the tested image by its OCI index instead of a config.
+if "containerimage.config.digest" in build:
+    identity = build["containerimage.config.digest"]
+else:
+    descriptor = build.get("containerimage.descriptor", {})
+    if descriptor.get("mediaType") != "application/vnd.oci.image.index.v1+json" or descriptor.get("digest") != digest:
+        sys.exit("Missing matching Buildx OCI index")
+    identity = digest
+if identity != sys.argv[2] or not all(re.fullmatch("sha256:[a-f0-9]{64}", d) for d in (identity, digest)):
     sys.exit("Buildx digest does not identify the tested image")
 if predicate.get("buildDefinition", predicate).get("buildType") != "https://mobyproject.org/buildkit@v1":
     sys.exit("Missing Buildx provenance")

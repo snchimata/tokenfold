@@ -296,6 +296,7 @@ jobs:
           path: artifact
       - name: Verify same-run release binaries and build a local image
         env:
+          TOKENFOLD_BUILD_METADATA: ${{ runner.temp }}/release-build.json
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
           MACHINE: ${{ matrix.machine }}

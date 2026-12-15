@@ -641,6 +641,7 @@ test("manual release rehearsal validates native container images without pushing
   assert.match(smoke, /x86_64-unknown-linux-musl/);
   assert.match(smoke, /aarch64-unknown-linux-musl/);
   assert.match(smoke, /name: tokenfold-\$\{\{ matrix\.target \}\}/);
+  assert.ok(smoke.includes('TOKENFOLD_BUILD_METADATA: ${{ runner.temp }}/release-build.json'));
   assert.match(smoke, /prepare-container-context\.py/);
   assert.ok(smoke.includes('test "${{ runner.environment }}" = github-hosted'));
   assert.ok(smoke.includes('RUNNER_ENVIRONMENT=github-hosted bash scripts/smoke-container.sh'));
