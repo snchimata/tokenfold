@@ -4197,11 +4197,18 @@ fn splice_unit(
         && let Some(body) = provider::codex_mcp_body(item.content)
     {
         // Change only the inner text, not the frame or retrieval state.
+        let mut policy = compression.clone();
+        let proof = if lossless_mixed(compression) {
+            "framed_json_roundtrip"
+        } else {
+            policy.representation = Some(Representation::Json);
+            "framed_json_whitespace_only"
+        };
         let Some(replacement) = provider::compress_codex_mcp(
             item.wire,
             item.content,
             body,
-            compression,
+            &policy,
             start,
             estimator,
             &expired,
@@ -4211,7 +4218,7 @@ fn splice_unit(
             return Ok(UnitEdit::Inline("no_verified_savings"));
         };
         candidate.extend_from_slice(&replacement);
-        return Ok(UnitEdit::Lossless("framed_json_whitespace_only"));
+        return Ok(UnitEdit::Lossless(proof));
     }
     // A later incompressible text result must not undo earlier verified folds.
     let allow_inline = sdk.is_some()
@@ -5521,6 +5528,34 @@ mod tests {
             actual.disposition
         );
         assert_eq!(actual.bytes, expected.to_string().as_bytes());
+
+        let mut mixed = folded_requested.clone();
+        mixed.enable.push("mixed_sections".into());
+        mixed.fidelity = Some(Fidelity::Lossless);
+        let rows = &value["items"];
+        let with_rows = |text: &str| {
+            let mut input = request.clone();
+            input["input"][1]["output"] = json!(framed.replace(&quoted, &json!(text).to_string()));
+            input
+        };
+        for input in [
+            rows.to_string(),
+            serde_json::to_string_pretty(rows).unwrap(),
+        ] {
+            let bytes = run(&with_rows(&input), &mixed).bytes;
+            let output: Value = serde_json::from_slice(&bytes).unwrap();
+            let body =
+                provider::codex_mcp_body(output["input"][1]["output"].as_str().unwrap()).unwrap();
+            let blocks: Value = serde_json::from_str(body).unwrap();
+            let folded = blocks[0]["text"].as_str().unwrap();
+            assert!(folded.len() < rows.to_string().len());
+            assert_eq!(
+                tokenfold_core::decode(folded.as_bytes(), DecodeFormat::Json).unwrap(),
+                rows.to_string().as_bytes()
+            );
+            assert_eq!(bytes, with_rows(folded).to_string().as_bytes());
+            assert_eq!(run(&output, &mixed).bytes, bytes);
+        }
 
         let run_wire = |wire: &str| {
             compress_observations(

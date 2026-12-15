@@ -1959,9 +1959,12 @@ sessions and failed commands do not qualify for this optimization.
 
 A wrapped Codex MCP result can be minified when it
 matches an MCP function call visible in the request. Only the JSON inside
-its text blocks is minified. Timing, framing, non-text blocks, and other
-fields stay intact. The proxy does not fold these frames or publish retrieval
-references inside them.
+its text blocks changes. By default this removes only JSON whitespace.
+With the explicit lossless recipe
+`--representation folded --compressors mixed_sections,log_field_fold,json_minify,json_field_fold`,
+eligible rows can also be folded if decoding restores the ordered minified JSON.
+Timing, framing, non-text blocks and other fields stay intact. No retrieval
+references are published inside these frames.
 
 By default, Responses WebSocket upgrades receive a local `426` after admission
 so compatible clients retry over HTTP/SSE. For a trusted non-browser client,

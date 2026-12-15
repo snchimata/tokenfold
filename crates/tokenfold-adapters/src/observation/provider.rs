@@ -362,12 +362,15 @@ fn response_item_units<'a>(
                 && part.is_none()
                 && content.len() >= policy.min_content_tokens
                 && codex_mcp_body(content).is_some_and(|body| {
-                    codex_mcp_can_shrink(body, expired)
-                        || (guard_numbers
-                            && tokenfold_core::transforms::json::has_out_of_range_integer(
-                                body.as_bytes(),
-                                expired,
-                            ) == Some(true))
+                    codex_mcp_can_shrink(
+                        body,
+                        super::lossless_mixed(selection.compression),
+                        expired,
+                    ) || (guard_numbers
+                        && tokenfold_core::transforms::json::has_out_of_range_integer(
+                            body.as_bytes(),
+                            expired,
+                        ) == Some(true))
                 });
             if expired() || skip(content) {
                 return None;
@@ -463,7 +466,7 @@ pub(super) fn codex_mcp_body(content: &str) -> Option<&str> {
         .filter(|body| body.starts_with('['))
 }
 
-fn codex_mcp_can_shrink(body: &str, expired: &dyn Fn() -> bool) -> bool {
+fn codex_mcp_can_shrink(body: &str, fold: bool, expired: &dyn Fn() -> bool) -> bool {
     let Ok(Some(Value::Array(blocks))) = parse_unambiguous_json_checked(body.as_bytes(), expired)
     else {
         return false;
@@ -485,7 +488,8 @@ fn codex_mcp_can_shrink(body: &str, expired: &dyn Fn() -> bool) -> bool {
             return false;
         }
         if !shrinkable && is_mcp_json(text, expired) {
-            shrinkable = !json_matches_minified_checked(text.as_bytes(), text.as_bytes(), expired);
+            shrinkable =
+                fold || !json_matches_minified_checked(text.as_bytes(), text.as_bytes(), expired);
         }
     }
     shrinkable && !expired()
@@ -512,7 +516,6 @@ pub(super) fn compress_codex_mcp(
     expired: &dyn Fn() -> bool,
 ) -> Result<Option<Vec<u8>>, String> {
     use super::{compress_result, proves_text_replacement};
-    use tokenfold_core::Representation;
 
     let Ok(Some(Value::Array(blocks))) = parse_unambiguous_json_checked(body.as_bytes(), expired)
     else {
@@ -530,8 +533,6 @@ pub(super) fn compress_codex_mcp(
         };
     };
     let proof_clock = policy.deadline_ms.map(|_| expired);
-    let mut policy = policy.clone();
-    policy.representation = Some(Representation::Json);
     let mut edits = Vec::new();
     for (block, raw) in blocks.iter().zip(wire) {
         if expired() {
@@ -556,8 +557,7 @@ pub(super) fn compress_codex_mcp(
                 Ok(None)
             };
         }
-        let Some(replacement) =
-            compress_result(text, InputFormat::Json, &policy, start, estimator)?
+        let Some(replacement) = compress_result(text, InputFormat::Json, policy, start, estimator)?
         else {
             continue;
         };
