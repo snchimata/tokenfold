@@ -736,8 +736,9 @@ fn exact_split(left: u8, right: u8) -> bool {
     // Neither pinned pre-tokenizer spans ASCII alphanumerics followed by these
     // delimiters, nor LF followed by ASCII alphanumerics. No special token spans
     // these cuts, and both adjacent bytes are ASCII (including for lossy UTF-8).
-    // A backslash can prefix the next pre-token but cannot extend the preceding one.
-    (left.is_ascii_alphanumeric() && matches!(right, b'"' | b',' | b':' | b']' | b'}' | b'\\'))
+    // A backslash or ESC can prefix the next pre-token but cannot extend the preceding one.
+    (left.is_ascii_alphanumeric()
+        && matches!(right, b'"' | b',' | b':' | b']' | b'}' | b'\\' | 0x1b))
         || (left == b'\n' && right.is_ascii_alphanumeric())
 }
 
@@ -1193,17 +1194,24 @@ mod tests {
 
     #[cfg(feature = "tiktoken")]
     #[test]
-    fn ascii_alphanumerics_before_backslashes_are_exact_cut_points() {
+    fn ascii_alphanumerics_before_escapes_are_exact_cut_points() {
         assert!(exact_split(b'a', b'\\'));
         assert!(exact_split(b'0', b'\\'));
+        assert!(exact_split(b'm', 0x1b));
+        assert!(exact_split(b'0', 0x1b));
+        let redraw = "42\x1b[0m\x1b[32m".repeat(80);
         for name in ["o200k_base", "cl100k_base"] {
             let estimator = bundled_encoding(name).unwrap();
+            assert_eq!(
+                estimator.count_bytes_until(redraw.as_bytes(), &mut || false),
+                Some(estimator.count_uncached(redraw.as_bytes()))
+            );
             assert!(
                 estimator
                     .bpe
                     .special_tokens()
                     .iter()
-                    .all(|token| !token.contains('\\'))
+                    .all(|token| !token.contains(['\\', '\x1b']))
             );
             for left in [
                 "plain word",
@@ -1215,6 +1223,9 @@ mod tests {
                 "a\r\n 9",
             ] {
                 for right in [
+                    "\x1b[31merror",
+                    "\x1b[0m\r\x1b[2K",
+                    "\x1bword",
                     r#"\",\n"#,
                     r"\u00e9β",
                     r"\\\x123",
