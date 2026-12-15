@@ -157,7 +157,13 @@ experiments cannot pair. The only admitted legacy trial mapping is the predeclar
 are explicit, including a whole omitted trial, repeated arm or unresolved outcome.
 The paired runner also checks run and model identity, rejects mixed policies per
 arm under `--records --gate`, and compares the failure ceiling to the exact
-counts rather than the rounded rate. Unclassified cost observations retain their amounts without
+counts rather than the rounded rate. With `--run-offline --gate` the summary
+still covers all pairs, but each policy, ratio and observation contrast
+must independently pass the ceiling and have raw successes. Missing CLI
+results or an unavailable requested observation arm fail the gate. The offline
+dummy scorer tests the harness, not model accuracy.
+
+Unclassified cost observations retain their amounts without
 inventing a currency or basis. Legacy success labels cannot become independent
 receipts or a complete economics ledger: this import is diagnostic-only, even if
 legacy pairing looks favorable. Original benchmark artifacts are never rewritten.

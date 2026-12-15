@@ -330,7 +330,7 @@ def validate_report(report, cases):
         or not pinned(report["revision"], 40) or not pinned(report["artifact_sha256"], 64)
         or report["setup"] not in ("managed_tokenfold", "isolated_external")):
         raise ValueError("invalid capture provenance")
-    expected = [((c["id"], turn, c["route"], digest(b), len(b)), b) for c in cases
+    expected = [((c["id"], turn, c["route"], digest(b), len(b)), b, c) for c in cases
                 for turn, b in enumerate(c["turns"], 1)]
     rows = report["rows"]
     if not isinstance(rows, list) or len(rows) != len(expected):
@@ -340,7 +340,8 @@ def validate_report(report, cases):
                      "prior_prefix_equal", "loopback_ms"}
     if counted:
         output_fields.update(("input_tokens", "forwarded_tokens"))
-    for row, (pin, body) in zip(rows, expected):
+    previous = None
+    for row, (pin, body, case) in zip(rows, expected):
         if (not isinstance(row, dict) or row.keys() != set(input_fields) | output_fields
             or type(row["turn"]) is not int or type(row["input_bytes"]) is not int
             or tuple(row[k] for k in input_fields) != pin):
@@ -356,12 +357,18 @@ def validate_report(report, cases):
             or (size is not None and (type(size) is not int or not 1 <= size <= MAX_BODY or not pinned(sha, 64)
                                       or type(row["static_prefix_equal"]) is not bool))):
             raise ValueError("invalid capture measurement")
+        if row["turn"] == 1 or size is None:
+            previous = None
         if (size is not None and report["setup"] == "managed_tokenfold"
-            and (row["case"] in CASES or row["case"] in HOLDOUT_CASES)
-            and not any(len(wire) == size and digest(wire) == sha
-                        for wire in managed_outputs(row["case"], body))):
-            suite = "recorded" if row["case"] in CASES else "holdout"
-            raise ValueError(f"managed {suite} changed protected bytes or tool values")
+            and (row["case"] in CASES or row["case"] in HOLDOUT_CASES)):
+            actual = next((wire for wire in managed_outputs(row["case"], body)
+                           if len(wire) == size and digest(wire) == sha), None)
+            if actual is None:
+                suite = "recorded" if row["case"] in CASES else "holdout"
+                raise ValueError(f"managed {suite} changed protected bytes or tool values")
+            static, prior, previous = prefix_checks(case["static"], previous, actual)
+            if row["static_prefix_equal"] is not static or row["prior_prefix_equal"] is not prior:
+                raise ValueError("managed prefix evidence disagrees with forwarded bytes")
         if counted:
             a, b = row["input_tokens"], row["forwarded_tokens"]
             if (type(a) is not int or not 1 <= a <= row["input_bytes"]

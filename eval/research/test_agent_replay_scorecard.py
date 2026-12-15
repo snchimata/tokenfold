@@ -74,6 +74,30 @@ class ReplayScorecard(unittest.TestCase):
             report["implementation"] = "headroom"
             replay.validate_report(report, cases)
 
+    def test_managed_prefix_claims_must_match_the_selected_wire_across_turns(self):
+        for case in replay.load_cases() + replay.load_cases("holdout"):
+            if case["id"] in ("claude-logs", "codex-search"):
+                continue
+            rows = []
+            previous = None
+            for turn, body in enumerate(case["turns"], 1):
+                variants = list(replay.managed_outputs(case["id"], body))
+                # Both wires are allowed individually, but undoing the prior fold breaks the prefix.
+                actual = body if turn == len(case["turns"]) else variants[-1]
+                static, prior, previous = replay.prefix_checks(case["static"], previous, actual)
+                rows.append({"case": case["id"], "route": case["route"], "turn": turn,
+                             "input_sha256": replay.digest(body), "input_bytes": len(body),
+                             "forwarded_sha256": replay.digest(actual), "forwarded_bytes": len(actual),
+                             "response_ok": True, "static_prefix_equal": static,
+                             "prior_prefix_equal": prior, "loopback_ms": 1.0})
+            self.assertIs(rows[-1]["prior_prefix_equal"], False)
+            report = replay.make_report("tokenfold", "a" * 40, "b" * 64, rows, "managed_tokenfold")
+            compared = replay.compare(report, report, [case])
+            self.assertTrue(all(not pair["comparable"] for pair in compared["rows"]))
+            rows[-1]["prior_prefix_equal"] = True
+            with self.assertRaisesRegex(ValueError, "prefix"):
+                replay.validate_report(report, [case])
+
     def test_comparison_fails_closed_on_tampered_inputs_and_unsuccessful_replay(self):
         cases = replay.load_cases()
         rows = []

@@ -1056,6 +1056,8 @@ def run_offline(
     ratios: list[float],
     observation: bool = False,
     observation_min_content_bytes: int = DEFAULT_OBSERVATION_MIN_CONTENT_BYTES,
+    *,
+    require_complete: bool = False,
 ) -> tuple[list[dict], list[dict]]:
     """Run every fixture through both arms. Returns `(records, rows)`.
 
@@ -1087,6 +1089,8 @@ def run_offline(
                 ("lossy", rb.compress_tokenfold_lossy(source, budget)),
             ):
                 if payload is None:
+                    if require_complete:
+                        raise ValueError(f"{task['id']}: missing {label}@{ratio} CLI result")
                     continue
                 raw_sandbox, candidate_sandbox = Sandbox(source), Sandbox(source)
                 try:
@@ -1138,6 +1142,8 @@ def run_offline(
         observation_records, observation_rows = run_observation(
             tasks_dir, observation_min_content_bytes
         )
+        if require_complete and not observation_records:
+            raise ValueError("missing requested observation arm")
         records.extend(observation_records)
         rows.extend(observation_rows)
     return records, rows
@@ -1190,7 +1196,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--observation-arm",
         action="store_true",
         help="also drive the real tokenfold-proxy observation path over the same "
-        "fixtures (needs the proxy binary; skipped, with a notice, when it is absent)",
+        "fixtures (missing proxy fails --gate; otherwise skipped with a notice)",
     )
     parser.add_argument(
         "--observation-min-content-bytes",
@@ -1278,6 +1284,7 @@ def main(argv=None) -> int:
                 ratios,
                 observation=args.observation_arm,
                 observation_min_content_bytes=args.observation_min_content_bytes,
+                require_complete=args.gate,
             )
         elif args.live_arm:
             paid_guard(args.live_upstream, args.live_model, args.live_allow_paid)
@@ -1312,6 +1319,16 @@ def main(argv=None) -> int:
             for arm in ARMS
         ):
             report["failures"].append("mixed runs, models or policy revisions: gate each contrast separately")
+        if args.run_offline and not args.records:
+            # The offline driver stamps both arms with the same policy and ratio.
+            contrasts = {}
+            for record in records:
+                key = (record["run_id"], record["model"], record["policy_revision"])
+                contrasts.setdefault(key, []).append(record)
+            if len(contrasts) > 1:
+                for key, group in contrasts.items():
+                    failures = gate_failures(aggregate(*pair_records(group)), args.max_cfr)
+                    report["failures"].extend(f"{key}: {failure}" for failure in failures)
         report["gate"] = "pass" if not report["failures"] else "fail"
     print(json.dumps(report, indent=2))
     return 1 if args.gate and report["failures"] else 0
