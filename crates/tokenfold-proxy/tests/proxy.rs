@@ -7439,6 +7439,10 @@ fn terminal_styles_require_explicit_lossless_recipe_and_restore_exactly() {
     let text: String = (0..40)
         .map(|i| format!("\x1b[1m\x1b[91merror\x1b[0m: invalid symbol {i}\r\n"))
         .collect();
+    let bar = "━".repeat(40);
+    let progress: String = (0..16)
+        .map(|i| format!("\x1b[90m{bar}\x1b[0m {i} MB\r\x1b[2K\x1b[90m{bar}\x1b[0m complete {i}\n"))
+        .collect();
     for (args, enabled) in [
         (&flags[..4], true),
         (&flags[..], false),
@@ -7452,36 +7456,40 @@ fn terminal_styles_require_explicit_lossless_recipe_and_restore_exactly() {
             false,
         ),
     ] {
-        let (upstream, received) = spawn_echo_upstream_for(2);
+        let (upstream, received) = spawn_echo_upstream_for(4);
         let proxy = ProxyProcess::start_with_env(
             &format!("http://{upstream}"),
             args,
             &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
         );
-        for (route, req, path) in tool_result_requests(&text) {
-            let wire = serde_json::to_vec(&req).unwrap();
-            let response = ureq::post(proxy.url(route))
-                .header("Content-Type", "application/json")
-                .send(wire.as_slice())
-                .unwrap();
-            assert_eq!(body_text(response), r#"{"echo":true}"#);
-            let sent = received.lock().unwrap();
-            let mut restored: Value = serde_json::from_slice(&sent).unwrap();
-            let item = restored.pointer_mut(path).unwrap();
-            let output = item.as_str().unwrap();
-            assert_eq!(
-                output.starts_with("__tf_sgr1__\n"),
-                enabled,
-                "{route} {args:?}"
-            );
-            if enabled {
-                assert!(sent.len() < wire.len());
-                *item = String::from_utf8(
-                    tokenfold_core::decode(output.as_bytes(), tokenfold_core::DecodeFormat::Auto)
+        for (input, header) in [
+            (&text, "__tf_sgr1__\n"),
+            (&progress, "__tf_nativefold1__\n"),
+        ] {
+            for (route, req, path) in tool_result_requests(input) {
+                let wire = serde_json::to_vec(&req).unwrap();
+                let response = ureq::post(proxy.url(route))
+                    .header("Content-Type", "application/json")
+                    .send(wire.as_slice())
+                    .unwrap();
+                assert_eq!(body_text(response), r#"{"echo":true}"#);
+                let sent = received.lock().unwrap();
+                let mut restored: Value = serde_json::from_slice(&sent).unwrap();
+                let item = restored.pointer_mut(path).unwrap();
+                let output = item.as_str().unwrap();
+                assert_eq!(output.starts_with(header), enabled, "{route} {args:?}");
+                if output != input {
+                    assert!(sent.len() < wire.len());
+                    *item = String::from_utf8(
+                        tokenfold_core::decode(
+                            output.as_bytes(),
+                            tokenfold_core::DecodeFormat::Auto,
+                        )
                         .unwrap(),
-                )
-                .unwrap()
-                .into();
+                    )
+                    .unwrap()
+                    .into();
+                }
                 assert_eq!(restored, req);
             }
         }
