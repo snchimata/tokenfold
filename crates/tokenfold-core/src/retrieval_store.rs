@@ -356,9 +356,8 @@ impl RetrievalStore {
     }
 
     /// Persists `bytes` under their SHA-256 hex hash, namespaced by `namespace`. Refuses to
-    /// store (and never partially stores) anything [`redaction::contains_secret`] flags — this
-    /// check runs unconditionally inside `store`, so no caller anywhere (pipeline, CLI, tests)
-    /// can reach a code path that stores secret-shaped bytes.
+    /// store a batch if the raw bytes or a decoded JSON string literal in any entry
+    /// match a known secret pattern. This check precedes all writes.
     pub fn store(
         &self,
         bytes: &[u8],
@@ -1306,7 +1305,7 @@ fn read_all_metadata(
 }
 
 pub(crate) fn validate_store_input(bytes: &[u8], namespace: &str) -> Result<(), TokenFoldError> {
-    if redaction::contains_secret(bytes) {
+    if redaction::contains_secret(bytes) || redaction::contains_escaped_secret(bytes) {
         return Err(TokenFoldError::SafetyViolation(
             "refusing to persist bytes that match a secret-redaction pattern".to_string(),
         ));
@@ -3205,6 +3204,29 @@ mod tests {
             );
             assert!(!root.exists(), "{family} caused a filesystem write");
         }
+    }
+
+    #[test]
+    fn escaped_json_secrets_reject_the_entire_batch_before_writing() {
+        let root = temp_root("escaped_secrets");
+        let store = RetrievalStore::filesystem(&root);
+        for bytes in [
+            r#"{"key":"\u0067hp_synthetic_store_never_a_key","key":"safe"}"#,
+            r#"{"nested":[{"sk\u002dproj-synthetic_store_never_a_key":0}]}"#,
+            r#""Authorization: Bearer\u0020abcDEF123.token-value""#,
+        ] {
+            let entries = [
+                (b"safe".as_slice(), "default", None),
+                (bytes.as_bytes(), "default", None),
+            ];
+            assert!(matches!(
+                store.store_batch(&entries),
+                Err(TokenFoldError::SafetyViolation(_))
+            ));
+            assert!(!root.exists());
+        }
+        let safe = br#"{"path":"C:\\work\\file","escaped":"\u0067ood"}"#;
+        assert!(validate_store_input(safe, "default").is_ok());
     }
 
     #[test]

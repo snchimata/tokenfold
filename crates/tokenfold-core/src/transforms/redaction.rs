@@ -98,6 +98,22 @@ pub fn contains_secret(input: &[u8]) -> bool {
         || private_key_matches(&text).next().is_some()
 }
 
+/// Screen escaped keys and values separately, including duplicate keys that a map would discard.
+pub(crate) fn contains_escaped_secret(input: &[u8]) -> bool {
+    if !input.contains(&b'\\') || !input.contains(&b'"') {
+        return false;
+    }
+    static QUOTED: OnceLock<Regex> = OnceLock::new();
+    let quoted = QUOTED
+        .get_or_init(|| Regex::new(r#""(?:[^"\\]|\\.)*""#).expect("fixed JSON string pattern"));
+    quoted.find_iter(&String::from_utf8_lossy(input)).any(|m| {
+        let literal = m.as_str();
+        literal.contains('\\')
+            && serde_json::from_str::<String>(literal)
+                .is_ok_and(|decoded| contains_secret(decoded.as_bytes()))
+    })
+}
+
 /// Scans `input` (treated as best-effort UTF-8 via lossy conversion) for known secret shapes
 /// and replaces each match with a marker identifying the kind of secret found. Returns the
 /// redacted bytes plus a count of total replacements made.
