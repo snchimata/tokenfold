@@ -1228,6 +1228,12 @@ fn native_lossless_folds_restore_path_lines_and_stanzas_with_one_disable_switch(
     let stanzas = format!("{}final stanza stays inline", stanza.repeat(12));
     for (id, original) in [
         ("path_fold", paths),
+        (
+            "path_fold",
+            (0..10)
+                .map(|id| format!("{path}team{id}\\report.md\n"))
+                .collect(),
+        ),
         ("line_runs", lines),
         ("stanza_runs", stanzas),
     ] {

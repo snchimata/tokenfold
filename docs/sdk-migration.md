@@ -512,7 +512,8 @@ or structured status records identify it. A stash-like heading alone is not a Gi
 line endings. Pass the folded text to `restore` to recover the original.
 
 For other plain-text output, opt in with `compressors=["path_fold"]` for path
-listings, `["line_runs"]` for adjacent identical lines, or `["stanza_runs"]`
+listings (including files in distinct folders under a shared root),
+`["line_runs"]` for adjacent identical lines, or `["stanza_runs"]`
 for adjacent identical blocks including their blank-line separators. These lossless folds
 only replace the input when they save tokens; `restore` reproduces the original
 bytes, including line endings. In the CLI, opt in with `--enable <id>` and

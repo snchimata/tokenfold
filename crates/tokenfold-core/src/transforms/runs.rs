@@ -305,7 +305,33 @@ fn fold_paths(input: &str, expired: &impl Fn() -> bool) -> Option<String> {
         parts.push(Part::Prefix(index, suffix));
     }
     if dictionary.len() == parts.len() {
-        return Some(input.into());
+        // Unique leaf directories can still share a long workspace root.
+        let Some((&first, rest)) = dictionary.split_first() else {
+            return Some(input.into());
+        };
+        let mut shared = first.as_bytes();
+        for prefix in rest {
+            if expired() {
+                return None;
+            }
+            let n = shared
+                .iter()
+                .zip(prefix.as_bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            shared = &shared[..n];
+        }
+        let Some(end) = shared.iter().rposition(|b| matches!(b, b'/' | b'\\')) else {
+            return Some(input.into());
+        };
+        parts.clear();
+        for line in input.split_inclusive('\n') {
+            if expired() {
+                return None;
+            }
+            parts.push(Part::Prefix(0, &line[end + 1..]));
+        }
+        return encode(input, &[&first[..=end]], &parts, expired);
     }
     encode(input, &dictionary, &parts, expired)
 }
@@ -480,6 +506,22 @@ pub(crate) fn unfold_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sibling_paths_share_only_complete_directories() {
+        let root = "/workspace/repeated-directory/".repeat(5);
+        let input = format!("{root}é/a\r\n{root}ê/b\n{root}ë/c");
+        let frame = fold_paths(&input, &|| false).unwrap();
+        assert!(frame.len() < input.len());
+        assert_eq!(
+            unfold_checked(&frame, input.len(), || false)
+                .unwrap()
+                .unwrap(),
+            input.as_bytes()
+        );
+        let unrelated = "foo/a\nbar/b";
+        assert_eq!(fold_paths(unrelated, &|| false).unwrap(), unrelated);
+    }
 
     #[test]
     fn compact_styles_preserve_visible_text_and_bound_the_inverse() {
