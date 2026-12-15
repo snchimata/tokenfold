@@ -179,7 +179,7 @@ fn main() {
         });
 
     // Mixed frames may contain log and JSON folds. Require the complete recipe.
-    let responses_mixed = sources["representation"] == ProxySource::Flag
+    let mixed_tool_results = sources["representation"] == ProxySource::Flag
         && sources["compressors"] == ProxySource::Flag
         && cli.representation == tokenfold_core::Representation::Folded
         && cli.fidelity == "lossless"
@@ -542,7 +542,7 @@ fn main() {
         && cli.idle_exit_secs.is_none()
         && !cli.no_compress
         && !cli.observe
-        && !responses_mixed
+        && !mixed_tool_results
         && disabled_compressors.is_empty()
         && cli.route_headers.is_empty()
         && cli.upstream_provider.is_none()
@@ -646,7 +646,7 @@ fn main() {
         role_policy: host_policy.role_policy,
         tool_policy,
         representation: cli.representation,
-        responses_mixed,
+        mixed_tool_results,
         disabled_compressors,
         retrieval_store: Arc::new(retrieval_store),
         retrieval_activity: Default::default(),

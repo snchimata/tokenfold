@@ -7224,6 +7224,80 @@ fn responses_search_folding_is_explicit_lossless_and_prefix_stable() {
 }
 
 #[test]
+fn mixed_tool_recipe_factors_repeated_lines_without_changing_the_envelope() {
+    use serde_json::{Value, json};
+    use tokenfold_core::{DecodeFormat, decode};
+
+    let flags = [
+        "--representation",
+        "folded",
+        "--compressors",
+        "mixed_sections,log_field_fold,json_minify,json_field_fold",
+    ];
+    let samples = [
+        "def route_N(station):\n    return station.distance + N\n",
+        "N,northern,west,open\n",
+        "route_N:\n  platform: N\n  region: west\n",
+        "<p class=\"route\">Platform N</p>\n",
+        "diff --git a/rN b/rN\n--- a/rN\n+++ b/rN\n@@ -1 +1 @@\n-old N\n+new N\n",
+        "src/network/services/route_N.py:N:    return check_route(route_N)\n",
+    ];
+    for args in [&[][..], &flags[..]] {
+        let (upstream, received) = spawn_echo_upstream_for(samples.len() * 2);
+        let proxy = ProxyProcess::start_with_env(
+            &format!("http://{upstream}"),
+            args,
+            &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
+        );
+        for sample in samples {
+            let text: String = (0..150)
+                .map(|n| sample.replace('N', &n.to_string()))
+                .collect();
+            for (route, request, path) in [
+                (
+                    "/v1/messages",
+                    json!({"model":"claude-sonnet-4-6","max_tokens":64,"messages":[
+                        {"role":"user","content":"Check routes"},
+                        {"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Bash","input":{}}]},
+                        {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":text}]}
+                    ]}),
+                    "/messages/2/content/0/content",
+                ),
+                (
+                    "/v1/responses",
+                    json!({"model":"gpt-4o","input":[
+                        {"role":"user","content":"Check routes"},
+                        {"type":"function_call","call_id":"c1","name":"shell_command","arguments":"{}"},
+                        {"type":"function_call_output","call_id":"c1","output":text}
+                    ]}),
+                    "/input/2/output",
+                ),
+            ] {
+                let wire = serde_json::to_vec(&request).unwrap();
+                let response = ureq::post(proxy.url(route))
+                    .header("Content-Type", "application/json")
+                    .send(wire.as_slice())
+                    .unwrap();
+                assert_eq!(body_text(response), r#"{"echo":true}"#);
+                let sent = received.lock().unwrap();
+                if args.is_empty() {
+                    assert_eq!(*sent, wire);
+                    continue;
+                }
+                let mut restored: Value = serde_json::from_slice(&sent).unwrap();
+                let output = restored.pointer_mut(path).unwrap();
+                let folded = output.as_str().unwrap();
+                assert!(folded.len() < text.len(), "{route}: {sample}");
+                *output = String::from_utf8(decode(folded.as_bytes(), DecodeFormat::Text).unwrap())
+                    .unwrap()
+                    .into();
+                assert_eq!(serde_json::to_vec(&restored).unwrap(), wire);
+            }
+        }
+    }
+}
+
+#[test]
 fn recorded_agent_history_stays_byte_identical_across_proxy_restart() {
     for fixture in [
         include_str!("../../../tests/fixtures/agent-replay/claude.json"),

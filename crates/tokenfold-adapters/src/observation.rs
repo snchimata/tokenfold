@@ -2296,8 +2296,10 @@ fn observe_since(
     let guard_numbers = sdk.as_ref().is_some_and(|sdk| sdk.guard_numbers);
     let allow_mixed = compression.mixed_sections_enabled()
         && (sdk.is_some()
-            || (format == AdapterFormat::OpenAiResponses
-                && compression.representation == Some(Representation::Folded)
+            || (matches!(
+                format,
+                AdapterFormat::OpenAiResponses | AdapterFormat::AnthropicMessages
+            ) && compression.representation == Some(Representation::Folded)
                 && compression.fidelity == Some(Fidelity::Lossless)));
     let allow_tool_prose = allow_mixed || sdk.as_ref().is_some_and(|sdk| sdk.prose.is_some());
     let allow_tool_logs = allow_mixed
@@ -3632,6 +3634,21 @@ fn tool_result_format(
                     content.as_bytes().trim_ascii_start().first(),
                     Some(b'{' | b'[')
                 ) =>
+        {
+            Some(InputFormat::PlainText)
+        }
+        // Fold repeated lines without parsing or discarding source or markup.
+        ContentKind::Code(_)
+        | ContentKind::Html
+        | ContentKind::Config
+        | ContentKind::Table
+        | ContentKind::Diff
+            if allow_mixed
+                && allow_tool_prose
+                && compression.representation == Some(Representation::Folded)
+                && compression.fidelity == Some(Fidelity::Lossless)
+                && bytes.contains(&b'\n')
+                && !matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'[')) =>
         {
             Some(InputFormat::PlainText)
         }
