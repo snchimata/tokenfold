@@ -8,6 +8,12 @@ use serde::{Deserialize, Serialize};
 use crate::{TokenFoldError, modes::TransformId};
 
 pub(crate) const HEADER: &str = "__tf_nativefold1__\n";
+const SGR: &str = "__tf_sgr1__\n";
+
+pub(crate) fn is_frame(input: &[u8]) -> bool {
+    input.starts_with(HEADER.as_bytes()) || input.starts_with(SGR.as_bytes())
+}
+
 pub(crate) const VERSION: &str = "1.0.0";
 
 // Ordered segments: literal, dictionary prefix plus suffix, or repeat a dictionary block.
@@ -108,7 +114,146 @@ fn fold_controls(input: &str, expired: &impl Fn() -> bool) -> Option<String> {
     if let Some(start) = first.filter(|&start| start != 0) {
         parts.insert(0, Part::Literal(&input[..start]));
     }
-    encode(input, dictionary, parts, expired)
+    // Preserve existing frames. Short color codes often cost more to quote than they save.
+    let original = encode(input, &dictionary, &parts, expired)?;
+    if original.len() < input.len() {
+        return Some(original);
+    }
+    let compact = pack_sgr(input, &dictionary, &parts, expired);
+    (!expired()).then(|| compact.unwrap_or(original))
+}
+
+fn only_sgr(control: &str) -> bool {
+    if control.is_empty() || control.len() > 96 {
+        return false;
+    }
+    let mut end = 0;
+    super::terminal::visit_controls(
+        control,
+        || false,
+        |span| {
+            let code = &control[span.clone()];
+            if span.start == end && code.starts_with("\x1b[") && code.ends_with('m') {
+                end = span.end;
+            }
+        },
+    )
+    .is_some()
+        && end == control.len()
+}
+
+// Three decimal digits of visible UTF-8 byte distance, then one dictionary digit.
+// Keep diagnostics contiguous instead of interleaving them with styling metadata.
+fn pack_sgr(
+    input: &str,
+    dictionary: &[&str],
+    parts: &[Part<'_>],
+    expired: &impl Fn() -> bool,
+) -> Option<String> {
+    use std::fmt::Write;
+    if parts.len() > 4096 || dictionary.len() > 10 || !dictionary.iter().all(|s| only_sgr(s)) {
+        return None;
+    }
+    let mut frame = format!("{SGR}{}\n", serde_json::to_string(dictionary).ok()?);
+    let mut gap = 0;
+    for part in parts {
+        if expired() || gap > 999 {
+            return None;
+        }
+        match part {
+            Part::Literal(text) => gap = text.len(),
+            Part::Prefix(id, text) => {
+                write!(frame, "{gap:03}{id}").ok()?;
+                gap = text.len();
+            }
+            Part::Repeat(..) => return None,
+        }
+    }
+    frame.push('\n');
+    for part in parts {
+        let (Part::Literal(text) | Part::Prefix(_, text)) = part else {
+            return None;
+        };
+        if expired() || frame.len() + text.len() >= input.len() {
+            return None;
+        }
+        frame.push_str(text);
+    }
+    Some(frame)
+}
+
+fn unfold_sgr(
+    frame: &str,
+    limit: usize,
+    mut expired: impl FnMut() -> bool,
+) -> Result<Option<Vec<u8>>, TokenFoldError> {
+    let invalid = || TokenFoldError::InvalidInput("invalid Tokenfold SGR frame".into());
+    let end = frame
+        .as_bytes()
+        .iter()
+        .take(4096)
+        .position(|&b| b == b'\n')
+        .ok_or_else(invalid)?;
+    let (table, rest) = (&frame[..end], &frame[end + 1..]);
+    let dictionary: Vec<String> = serde_json::from_str(table).map_err(|_| invalid())?;
+    if dictionary.is_empty() || dictionary.len() > 10 || !dictionary.iter().all(|s| only_sgr(s)) {
+        return Err(invalid());
+    }
+    let end = rest
+        .as_bytes()
+        .iter()
+        .take(4 * 4096 + 1)
+        .position(|&b| b == b'\n')
+        .ok_or_else(invalid)?;
+    let (codes, mut text) = (&rest.as_bytes()[..end], &rest[end + 1..]);
+    if codes.is_empty() || !codes.len().is_multiple_of(4) || !codes.iter().all(u8::is_ascii_digit) {
+        return Err(invalid());
+    }
+    let mut active = false;
+    let mut cancelled = false;
+    let valid = super::terminal::visit_controls(
+        text,
+        || {
+            cancelled = expired();
+            cancelled
+        },
+        |_| active = true,
+    );
+    if cancelled {
+        return Ok(None);
+    }
+    if valid.is_none() || active {
+        return Err(invalid());
+    }
+    let mut out = Vec::new();
+    for code in codes.as_chunks::<4>().0 {
+        if expired() {
+            return Ok(None);
+        }
+        let gap = code[..3]
+            .iter()
+            .fold(0usize, |n, b| n * 10 + usize::from(b - b'0'));
+        let style = dictionary
+            .get(usize::from(code[3] - b'0'))
+            .ok_or_else(invalid)?;
+        let (before, after) = text.split_at_checked(gap).ok_or_else(invalid)?;
+        if out.len() + gap + style.len() > limit {
+            return Ok(None);
+        }
+        out.extend_from_slice(before.as_bytes());
+        out.extend_from_slice(style.as_bytes());
+        text = after;
+    }
+    if text.len() > limit - out.len() {
+        return Ok(None);
+    }
+    for chunk in text.as_bytes().chunks(4096) {
+        if expired() {
+            return Ok(None);
+        }
+        out.extend_from_slice(chunk);
+    }
+    Ok((!expired()).then_some(out))
 }
 
 fn fold_table(input: &str, expired: &impl Fn() -> bool) -> Option<String> {
@@ -130,7 +275,7 @@ fn fold_table(input: &str, expired: &impl Fn() -> bool) -> Option<String> {
         let end = cells.get(i + 1).map_or(input.len(), |next| next.start);
         parts.push(Part::Prefix(index, &input[range.end..end]));
     }
-    encode(input, dictionary, parts, expired)
+    encode(input, &dictionary, &parts, expired)
 }
 
 fn fold_paths(input: &str, expired: &impl Fn() -> bool) -> Option<String> {
@@ -162,7 +307,7 @@ fn fold_paths(input: &str, expired: &impl Fn() -> bool) -> Option<String> {
     if dictionary.len() == parts.len() {
         return Some(input.into());
     }
-    encode(input, dictionary, parts, expired)
+    encode(input, &dictionary, &parts, expired)
 }
 
 fn fold_runs<'a>(
@@ -208,7 +353,7 @@ fn fold_runs<'a>(
     if inline_from < input.len() {
         parts.push(Part::Literal(&input[inline_from..]));
     }
-    encode(input, dictionary, parts, expired)
+    encode(input, &dictionary, &parts, expired)
 }
 
 fn intern<'a>(
@@ -224,8 +369,8 @@ fn intern<'a>(
 
 fn encode(
     input: &str,
-    dictionary: Vec<&str>,
-    parts: Vec<Part<'_>>,
+    dictionary: &[&str],
+    parts: &[Part<'_>],
     expired: &impl Fn() -> bool,
 ) -> Option<String> {
     let Some(limit) = input.len().checked_sub(HEADER.len() + 1) else {
@@ -250,10 +395,13 @@ pub(crate) fn unfold_checked(
     mut expired: impl FnMut() -> bool,
 ) -> Result<Option<Vec<u8>>, TokenFoldError> {
     let invalid = || TokenFoldError::InvalidInput("invalid Tokenfold native text frame".into());
-    let body = frame.strip_prefix(HEADER).ok_or_else(invalid)?;
     if frame.len() > limit || expired() {
         return Ok(None);
     }
+    if let Some(body) = frame.strip_prefix(SGR) {
+        return unfold_sgr(body, limit, expired);
+    }
+    let body = frame.strip_prefix(HEADER).ok_or_else(invalid)?;
     let Some((dictionary, parts)): Option<(Vec<String>, Vec<DecodedPart>)> =
         super::json::read_json_checked(body.as_bytes(), &mut expired).map_err(|_| invalid())?
     else {
@@ -332,6 +480,46 @@ pub(crate) fn unfold_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_styles_preserve_visible_text_and_bound_the_inverse() {
+        let input = "α\x1b[1m\x1b[91merror\x1b[0m: invalid input\r\n".repeat(80);
+        let frame = fold_controls(&input, &|| false).unwrap();
+        assert!(frame.starts_with(SGR));
+        assert!(frame.ends_with(&"αerror: invalid input\r\n".repeat(80)));
+        assert!(!frame.contains('\x1b'));
+        assert_eq!(
+            unfold_checked(&frame, input.len(), || false)
+                .unwrap()
+                .unwrap(),
+            input.as_bytes()
+        );
+        assert!(
+            unfold_checked(&frame, input.len() - 1, || false)
+                .unwrap()
+                .is_none()
+        );
+        let mut polls = 0;
+        assert!(
+            unfold_checked(&frame, input.len(), || {
+                polls += 1;
+                polls == 15
+            })
+            .unwrap()
+            .is_none()
+        );
+        for body in [
+            "[\"\\u001b[0m\"]\n0010\nα",
+            "[\"\\u001b[0m\"]\n0001\ntext",
+            "[\"\\u001b[0m\"]\n0x00\ntext",
+            "[\"\\u001b[0m\"]\n000\ntext",
+            "[\"\\u001b[0m\"]\n0000\n\x1b[0m",
+            "[\"\\u001b[?25h\"]\n0000\ntext",
+            "[\"hidden\\u001b[31m\"]\n0000\ntext",
+        ] {
+            assert!(unfold_checked(&format!("{SGR}{body}"), 4096, || false).is_err());
+        }
+    }
 
     #[test]
     fn inverse_rejects_bad_parts_and_bounds_repeat_expansion() {

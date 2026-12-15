@@ -529,7 +529,9 @@ For shell output, use `format="build_log"` and
 `compressors=["terminal_cleanup"]` (CLI: `--format command --enable terminal_cleanup`).
 Complete color, title, hyperlink, and supported mode controls are stored in an
 escaped dictionary rather than emitted as active terminal controls. Restore
-recovers the exact source. Reversible preparation with an authorized store
+recovers the exact source. Repeated short color sequences can use a compact
+`__tf_sgr1__` frame that keeps diagnostics together and requires a 0.7 decoder.
+Older terminal frames remain readable. Reversible preparation with an authorized store
 can also replace runs of dense control-only lines with references. Visible
 lines remain inline; unsupported or unfinished controls are not rewritten.
 

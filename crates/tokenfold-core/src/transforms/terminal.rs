@@ -7,6 +7,7 @@ use super::text_select::{ReversibleTextPlan, SelectionSpan, coalesce_spans, plan
 
 pub(crate) const ID: &str = "terminal_cleanup";
 pub(crate) const VERSION: &str = "1.0.0";
+pub(crate) const FOLD_VERSION: &str = "1.1.0";
 
 pub(crate) fn plan_elision(
     text: &str,
@@ -71,7 +72,7 @@ pub(crate) fn plan_elision(
 /// Unknown or incomplete controls make the whole input ineligible.
 pub(crate) fn visit_controls(
     text: &str,
-    expired: &impl Fn() -> bool,
+    mut expired: impl FnMut() -> bool,
     mut visit: impl FnMut(Range<usize>),
 ) -> Option<()> {
     let bytes = text.as_bytes();

@@ -2040,8 +2040,7 @@ fn apply_single_transform(
     deadline: &Deadline,
 ) -> Result<Vec<u8>, String> {
     // The text decoder restores one frame; do not rewrite or wrap an existing native frame.
-    if bytes.starts_with(transforms::runs::HEADER.as_bytes())
-        || bytes.starts_with(transforms::mixed::HEADER.as_bytes())
+    if transforms::runs::is_frame(bytes) || bytes.starts_with(transforms::mixed::HEADER.as_bytes())
     {
         return Ok(bytes.to_vec());
     }

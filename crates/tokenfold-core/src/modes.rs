@@ -312,7 +312,7 @@ pub static ALL_ENTRIES: &[ModeEntry] = &[
     },
     ModeEntry {
         transform_id: TransformId::TerminalCleanup,
-        version: crate::transforms::terminal::VERSION,
+        version: crate::transforms::terminal::FOLD_VERSION,
         applicable_formats: &[InputFormat::CommandOutput],
         ..NATIVE_TEXT_FOLD
     },

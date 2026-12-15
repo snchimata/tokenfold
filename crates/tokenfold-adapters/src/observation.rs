@@ -3659,6 +3659,15 @@ fn tool_result_format(
         {
             Some(InputFormat::CommandOutput)
         }
+        ContentKind::Prose
+            if allow_tool_logs
+                && lossless_mixed(compression)
+                && compression.terminal_cleanup_enabled()
+                && !matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'['))
+                && sample.windows(2).any(|pair| pair == b"\x1b[") =>
+        {
+            Some(InputFormat::CommandOutput)
+        }
         ContentKind::Prose | ContentKind::Search
             if allow_tool_prose
                 && !matches!(

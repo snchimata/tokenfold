@@ -169,7 +169,7 @@ pub fn decode(input: &[u8], from: DecodeFormat) -> Result<Vec<u8>, TokenFoldErro
 }
 
 pub(crate) fn is_native_text_frame(input: &[u8]) -> bool {
-    input.starts_with(runs::HEADER.as_bytes())
+    runs::is_frame(input)
         || input.starts_with(search::HEADER.as_bytes())
         || input.starts_with(mixed::HEADER.as_bytes())
 }
@@ -179,7 +179,7 @@ pub(crate) fn unfold_native_text_checked(
     limit: usize,
     expired: impl FnMut() -> bool,
 ) -> Result<Option<Vec<u8>>, TokenFoldError> {
-    if text.starts_with(runs::HEADER) {
+    if runs::is_frame(text.as_bytes()) {
         runs::unfold_checked(text, limit, expired)
     } else if text.starts_with(mixed::HEADER) {
         mixed::unfold_checked(text, limit, expired)

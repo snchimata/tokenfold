@@ -6718,7 +6718,7 @@ fn enabling_observations_shrinks_only_the_tool_result() {
     let expected = host_feature_digest(&proxy);
     assert_eq!(
         expected,
-        "947cd206b14bfc974363e8890d15fd869232d8d06bc9c7e027dbda3ba2f5b724"
+        "f6daca536a249656d7ceadae65eb08502252abb2ed42595cd4dd76779d96434b"
     );
     assert_eq!(
         response.headers()["x-tokenfold-feature-digest"]
@@ -7223,9 +7223,33 @@ fn responses_search_folding_is_explicit_lossless_and_prefix_stable() {
     }
 }
 
+fn tool_result_requests(text: &str) -> [(&'static str, serde_json::Value, &'static str); 2] {
+    use serde_json::json;
+    [
+        (
+            "/v1/messages",
+            json!({"model":"claude-sonnet-4-6","max_tokens":64,"messages":[
+                {"role":"user","content":"Check routes"},
+                {"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Bash","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":text}]}
+            ]}),
+            "/messages/2/content/0/content",
+        ),
+        (
+            "/v1/responses",
+            json!({"model":"gpt-4o","input":[
+                {"role":"user","content":"Check routes"},
+                {"type":"function_call","call_id":"c1","name":"shell_command","arguments":"{}"},
+                {"type":"function_call_output","call_id":"c1","output":text}
+            ]}),
+            "/input/2/output",
+        ),
+    ]
+}
+
 #[test]
 fn mixed_tool_recipe_factors_repeated_lines_without_changing_the_envelope() {
-    use serde_json::{Value, json};
+    use serde_json::Value;
     use tokenfold_core::{DecodeFormat, decode};
 
     let flags = [
@@ -7256,26 +7280,7 @@ fn mixed_tool_recipe_factors_repeated_lines_without_changing_the_envelope() {
             let text: String = (0..150)
                 .map(|n| sample.replace('N', &n.to_string()))
                 .collect();
-            for (route, request, path) in [
-                (
-                    "/v1/messages",
-                    json!({"model":"claude-sonnet-4-6","max_tokens":64,"messages":[
-                        {"role":"user","content":"Check routes"},
-                        {"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Bash","input":{}}]},
-                        {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":text}]}
-                    ]}),
-                    "/messages/2/content/0/content",
-                ),
-                (
-                    "/v1/responses",
-                    json!({"model":"gpt-4o","input":[
-                        {"role":"user","content":"Check routes"},
-                        {"type":"function_call","call_id":"c1","name":"shell_command","arguments":"{}"},
-                        {"type":"function_call_output","call_id":"c1","output":text}
-                    ]}),
-                    "/input/2/output",
-                ),
-            ] {
+            for (route, request, path) in tool_result_requests(&text) {
                 let wire = serde_json::to_vec(&request).unwrap();
                 let response = ureq::post(proxy.url(route))
                     .header("Content-Type", "application/json")
@@ -7315,6 +7320,70 @@ fn mixed_tool_recipe_factors_repeated_lines_without_changing_the_envelope() {
                     [prefix.as_slice(), suffix].concat(),
                     "{route}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn terminal_styles_require_explicit_lossless_recipe_and_restore_exactly() {
+    use serde_json::Value;
+    let recipe = "mixed_sections,log_field_fold,json_minify,json_field_fold,terminal_cleanup";
+    let flags = [
+        "--representation",
+        "folded",
+        "--compressors",
+        recipe,
+        "--disable",
+        "terminal_cleanup",
+    ];
+    let text: String = (0..40)
+        .map(|i| format!("\x1b[1m\x1b[91merror\x1b[0m: invalid symbol {i}\r\n"))
+        .collect();
+    for (args, enabled) in [
+        (&flags[..4], true),
+        (&flags[..], false),
+        (
+            &[
+                "--representation",
+                "folded",
+                "--compressors",
+                "mixed_sections,log_field_fold,json_minify,json_field_fold",
+            ][..],
+            false,
+        ),
+    ] {
+        let (upstream, received) = spawn_echo_upstream_for(2);
+        let proxy = ProxyProcess::start_with_env(
+            &format!("http://{upstream}"),
+            args,
+            &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
+        );
+        for (route, req, path) in tool_result_requests(&text) {
+            let wire = serde_json::to_vec(&req).unwrap();
+            let response = ureq::post(proxy.url(route))
+                .header("Content-Type", "application/json")
+                .send(wire.as_slice())
+                .unwrap();
+            assert_eq!(body_text(response), r#"{"echo":true}"#);
+            let sent = received.lock().unwrap();
+            let mut restored: Value = serde_json::from_slice(&sent).unwrap();
+            let item = restored.pointer_mut(path).unwrap();
+            let output = item.as_str().unwrap();
+            assert_eq!(
+                output.starts_with("__tf_sgr1__\n"),
+                enabled,
+                "{route} {args:?}"
+            );
+            if enabled {
+                assert!(sent.len() < wire.len());
+                *item = String::from_utf8(
+                    tokenfold_core::decode(output.as_bytes(), tokenfold_core::DecodeFormat::Auto)
+                        .unwrap(),
+                )
+                .unwrap()
+                .into();
+                assert_eq!(restored, req);
             }
         }
     }

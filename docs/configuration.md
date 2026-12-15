@@ -813,6 +813,8 @@ tokenfold-proxy --representation folded --compressors mixed_sections,log_field_f
 
 All four IDs must remain allowed because a mixed frame can contain both
 JSON and log folds. Disabling any one turns off this mixed-text path.
+Append `,terminal_cleanup` to the same list to fold repeated terminal styles
+in eligible shell output. Omitting or disabling it leaves that step off.
 Repeated lines in source code, patches, tables, markup and configuration
 can use the same fold. It does not remove function bodies or summarize text.
 The allowlist still restricts other routes. The model sees the folded

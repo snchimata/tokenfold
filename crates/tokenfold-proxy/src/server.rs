@@ -1485,7 +1485,16 @@ fn forwarding_compression_builder(
             Some(AdapterFormat::OpenAiResponses | AdapterFormat::AnthropicMessages)
         )
     {
-        builder.enable("mixed_sections")
+        let builder = builder.enable("mixed_sections");
+        if config
+            .disabled_compressors
+            .iter()
+            .any(|id| id == "terminal_cleanup")
+        {
+            builder
+        } else {
+            builder.enable("terminal_cleanup")
+        }
     } else if adapter == Some(AdapterFormat::GeminiGenerateContent) {
         builder.role_policy(tokenfold_core::budget::RolePolicy {
             frozen_prefix_messages: config.role_policy.frozen_prefix_messages,

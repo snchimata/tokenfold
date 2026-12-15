@@ -1436,6 +1436,14 @@ fn terminal_cleanup_folds_complete_controls_and_restores_exact_bytes() {
     call["options"]["disable"] = json!(["terminal_cleanup"]);
     assert_eq!(prepare_wire(&call)["output"], original);
     call["options"]["disable"] = json!([]);
+    let styled: String = (0..40)
+        .map(|i| format!("\x1b[1m\x1b[91merror\x1b[0m: invalid symbol {i}\r\n"))
+        .collect();
+    call["input"]["text"] = json!(styled);
+    let decision = prepare_wire(&call);
+    let frame = decision["output"].as_str().unwrap();
+    assert!(frame.starts_with("__tf_sgr1__\n"));
+    assert_eq!(restore_wire(json!({"text":frame}))["output"], styled);
     for control in [
         "\x1b[2J",
         "\x1b]52;c;YQ==\x07",
