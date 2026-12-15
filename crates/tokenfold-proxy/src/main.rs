@@ -178,6 +178,24 @@ fn main() {
             std::process::exit(error.exit_code());
         });
 
+    if cli.experimental_line_runs
+        && !(sources["representation"] == ProxySource::Flag
+            && sources["compressors"] == ProxySource::Flag
+            && cli.representation == tokenfold_core::Representation::Folded
+            && cli.fidelity == "lossless"
+            && cli.compressors == ["line_runs"]
+            && !cli.stabilize)
+    {
+        eprintln!(
+            "error: --experimental-line-runs requires --representation folded --compressors line_runs and lossless fidelity without stabilization"
+        );
+        std::process::exit(2);
+    }
+    let experimental_line_runs = cli.experimental_line_runs
+        && !disabled_compressors
+            .iter()
+            .any(|id| matches!(id.as_str(), "line_runs" | "native_folds"));
+
     // Mixed frames may contain log and JSON folds. Require the complete recipe.
     let mixed_tool_results = sources["representation"] == ProxySource::Flag
         && sources["compressors"] == ProxySource::Flag
@@ -542,6 +560,7 @@ fn main() {
         && cli.idle_exit_secs.is_none()
         && !cli.no_compress
         && !cli.observe
+        && !experimental_line_runs
         && !mixed_tool_results
         && disabled_compressors.is_empty()
         && cli.route_headers.is_empty()
@@ -646,6 +665,7 @@ fn main() {
         role_policy: host_policy.role_policy,
         tool_policy,
         representation: cli.representation,
+        experimental_line_runs,
         mixed_tool_results,
         disabled_compressors,
         retrieval_store: Arc::new(retrieval_store),

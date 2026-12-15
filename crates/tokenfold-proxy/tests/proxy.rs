@@ -7427,6 +7427,59 @@ fn mixed_tool_recipe_factors_repeated_lines_without_changing_the_envelope() {
 }
 
 #[test]
+fn inline_counts_require_explicit_flags_and_restore_both_tool_routes() {
+    let flags = [
+        "--representation",
+        "folded",
+        "--compressors",
+        "line_runs",
+        "--experimental-line-runs",
+        "--disable",
+        "line_runs",
+    ];
+    let text = "src/jobs/reader.rs:17: retry\n".repeat(24);
+    for (args, enabled) in [
+        (&flags[..4], false),
+        (&flags[..5], true),
+        (&flags[..], false),
+    ] {
+        let (upstream, received) = spawn_echo_upstream_for(4);
+        let proxy = ProxyProcess::start_with_env(
+            &format!("http://{upstream}"),
+            args,
+            &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
+        );
+        for input in [text.as_str(), text.trim_end()] {
+            for (route, req, path) in tool_result_requests(input) {
+                let wire = serde_json::to_vec(&req).unwrap();
+                let response = ureq::post(proxy.url(route))
+                    .header("Content-Type", "application/json")
+                    .send(wire.as_slice())
+                    .unwrap();
+                assert_eq!(body_text(response), r#"{"echo":true}"#);
+                let sent = received.lock().unwrap();
+                if !enabled || !input.ends_with('\n') {
+                    assert_eq!(*sent, wire);
+                    continue;
+                }
+                let mut restored: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+                let item = restored.pointer_mut(path).unwrap();
+                let frame = item.as_str().unwrap();
+                assert!(frame.starts_with("__tf_lines1__\nLine counts:\n24x "));
+                assert!(sent.len() < wire.len());
+                *item = String::from_utf8(
+                    tokenfold_core::decode(frame.as_bytes(), tokenfold_core::DecodeFormat::Auto)
+                        .unwrap(),
+                )
+                .unwrap()
+                .into();
+                assert_eq!(restored, req);
+            }
+        }
+    }
+}
+
+#[test]
 fn terminal_styles_require_explicit_lossless_recipe_and_restore_exactly() {
     use serde_json::Value;
     let recipe = "mixed_sections,log_field_fold,json_minify,json_field_fold,terminal_cleanup";

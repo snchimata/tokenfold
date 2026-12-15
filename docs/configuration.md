@@ -803,6 +803,18 @@ record and `/health`, even when the package versions match. Older launchers reta
 their previous behavior. Update both binaries and restart the proxy to use the
 new check.
 
+To test inline counts for adjacent identical tool lines on OpenAI Responses
+and Anthropic Messages, use this separate lossless proxy recipe:
+
+```sh
+tokenfold-proxy --representation folded --compressors line_runs --experimental-line-runs
+```
+
+All three flags must be explicit. The allowlist must contain only `line_runs`.
+Disabling `line_runs` or `native_folds` still wins. This experiment leaves
+unterminated lines unchanged and requires a decoder that supports
+`__tf_lines1__`. Counts are visible to the model and can affect answers.
+
 For lossless OpenAI Responses and Anthropic Messages tool results, these proxy
 flags opt into mixed text and log folding. Use both flags on the
 proxy process; a config or environment allowlist alone does not opt in.

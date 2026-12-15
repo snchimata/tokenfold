@@ -202,6 +202,9 @@ pub struct ProxyArgs {
     /// Experimental lossy tool-schema annotation removal (command line only; requires --cache-mode token).
     #[arg(long, value_parser = ["compact"])]
     pub tool_schema: Option<String>,
+    /// Experimental inline counts for repeated tool lines (command line only).
+    #[arg(long)]
+    pub experimental_line_runs: bool,
     /// Restrict optional compressors to these comma-separated IDs.
     #[arg(long, value_delimiter = ',')]
     pub compressors: Vec<String>,
@@ -378,6 +381,7 @@ impl ProxyArgs {
     /// Launcher reuse supports only the upstream transport defaults for its usage mode.
     pub fn uses_default_upstream_transport(&self) -> bool {
         !self.websocket_relay
+            && !self.experimental_line_runs
             && !self.stabilize
             && self.uses_default_upstream_pool()
             && self.upstream_timeout_secs == self.launcher_exchange_default_secs()
@@ -673,6 +677,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
                 | "expand_budget_tokens"
                 | "cache_advisor"
                 | "auto_cache_control"
+                | "experimental_line_runs"
                 | "stabilize"
                 | "tool_schema"
                 | "uds"
@@ -1498,7 +1503,12 @@ mod tests {
         let default = resolve(&[]).unwrap();
         assert!(!default.args.cache_advisor && !default.args.auto_cache_control);
         assert!(!default.args.stabilize);
-        for id in ["cache_advisor", "auto_cache_control", "stabilize"] {
+        for id in [
+            "cache_advisor",
+            "auto_cache_control",
+            "stabilize",
+            "experimental_line_runs",
+        ] {
             assert!(!default.sources.contains_key(id));
             assert!(default.public_view().unwrap().get(id).is_none());
         }

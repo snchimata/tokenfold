@@ -281,6 +281,17 @@ fn sectioned_config(sample: &str) -> bool {
             .is_some_and(|(key, _)| bare(key.trim()))
 }
 
+fn counted_lines(policy: &CompressionPolicy) -> bool {
+    policy.experimental
+        && policy.enable.iter().any(|id| id == "line_runs")
+        && !policy
+            .disabled
+            .iter()
+            .any(|id| matches!(id.as_str(), "line_runs" | "native_folds"))
+        && policy.representation == Some(Representation::Folded)
+        && policy.fidelity == Some(Fidelity::Lossless)
+}
+
 fn lossless_mixed(policy: &CompressionPolicy) -> bool {
     policy.mixed_sections_enabled()
         && policy.representation == Some(Representation::Folded)
@@ -2332,8 +2343,11 @@ fn observe_since(
             AdapterFormat::OpenAiResponses | AdapterFormat::AnthropicMessages
         ) && lossless_mixed(compression)
     };
-    let allow_tool_prose = allow_mixed || sdk.as_ref().is_some_and(|sdk| sdk.prose.is_some());
+    let allow_counts = sdk.is_none() && counted_lines(compression);
+    let allow_tool_prose =
+        allow_mixed || allow_counts || sdk.as_ref().is_some_and(|sdk| sdk.prose.is_some());
     let allow_tool_logs = allow_mixed
+        || allow_counts
         || sdk.is_some() && compression.terminal_cleanup_enabled()
         || sdk
             .as_ref()
@@ -4227,11 +4241,12 @@ fn splice_unit(
         return Ok(UnitEdit::Lossless(proof));
     }
     // A later incompressible text result must not undo earlier verified folds.
+    let counts_only = sdk.is_none() && counted_lines(compression);
     let allow_inline = sdk.is_some()
         || (matches!(
             item.format,
             InputFormat::PlainText | InputFormat::CommandOutput
-        ) && lossless_mixed(compression));
+        ) && (lossless_mixed(compression) || counts_only));
     let mut omission_blocked = None;
     let sdk_tool = sdk
         .as_ref()
@@ -4329,6 +4344,8 @@ fn splice_unit(
         .unwrap_or(compression);
     let proof = |replacement: &str| {
         replacement.len() < item.content.len()
+            // The proxy experiment qualifies inline counts, not dictionary fallback.
+            && (!counts_only || replacement.starts_with("__tf_lines1__\n"))
             && proves_text_replacement(
                 item.content,
                 replacement,

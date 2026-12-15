@@ -167,6 +167,7 @@ pub struct ProxyConfig {
     pub tool_policy: tokenfold_core::config::ToolPolicySettings,
     pub representation: Representation,
     pub mixed_tool_results: bool,
+    pub experimental_line_runs: bool,
     pub disabled_compressors: Vec<String>,
     pub retrieval_store: Arc<RetrievalStore>,
     pub retrieval_activity: RetrievalActivity,
@@ -1479,6 +1480,14 @@ fn forwarding_compression_builder(
     adapter: Option<AdapterFormat>,
 ) -> CompressionPolicyBuilder {
     let builder = compression_builder(config, preset, target);
+    if config.experimental_line_runs
+        && matches!(
+            adapter,
+            Some(AdapterFormat::OpenAiResponses | AdapterFormat::AnthropicMessages)
+        )
+    {
+        return builder.enable("line_runs").experimental(true);
+    }
     if config.mixed_tool_results
         && matches!(
             adapter,
@@ -5298,6 +5307,7 @@ mod response_tests {
                 tool_policy: Default::default(),
                 representation: Representation::Json,
                 mixed_tool_results: false,
+                experimental_line_runs: false,
                 disabled_compressors: Vec::new(),
                 retrieval_store: Arc::new(RetrievalStore::memory()),
                 retrieval_activity: RetrievalActivity::default(),
