@@ -2343,7 +2343,8 @@ fn observe_since(
             AdapterFormat::OpenAiResponses | AdapterFormat::AnthropicMessages
         ) && lossless_mixed(compression)
     };
-    let allow_counts = sdk.is_none() && counted_lines(compression);
+    let allow_counts =
+        sdk.is_none() && (counted_lines(compression) || compression.proxy_tool_folds());
     let allow_tool_prose =
         allow_mixed || allow_counts || sdk.as_ref().is_some_and(|sdk| sdk.prose.is_some());
     let allow_tool_logs = allow_mixed
@@ -2554,6 +2555,11 @@ fn observe_since(
     }
     let role_policy = (eligible.len() > tool_count).then(|| {
         let mut policy = lossless.clone();
+        if policy.proxy_tool_folds() {
+            policy
+                .disabled
+                .extend(["line_runs".into(), "terminal_cleanup".into()]);
+        }
         policy
             .disabled
             .extend(["log_compaction".into(), "diff_compaction".into()]);
@@ -3643,6 +3649,37 @@ fn tool_result_format(
     }
     // Classify the lead-in; the compressor and exact inverse still see the whole result.
     let sample = &content.as_bytes()[..content.floor_char_boundary(16 * 1024)];
+    // Only inspect the full text for likely candidates. Unknown terminal controls never
+    // fall back to ordinary runs, and incomplete lines stay inline.
+    if compression.proxy_tool_folds() {
+        let lead = &content[..sample.len()];
+        let terminal = lead.contains("\x1b[?25l");
+        let mut previous = "";
+        let mut count = 0;
+        let eligible = terminal
+            || lead.split_terminator('\n').any(|line| {
+                count = if line == previous { count + 1 } else { 1 };
+                previous = line;
+                count >= 3 && !line.trim().is_empty()
+            });
+        if !eligible
+            || !content.ends_with('\n')
+            || matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'['))
+            || (!terminal
+                && content
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\t')))
+            || router::has_workflow_tags(bytes)
+            || redaction::contains_secret(bytes)
+            || expired()
+        {
+            note_invalid();
+            return None;
+        }
+        if terminal {
+            return Some(InputFormat::CommandOutput);
+        }
+    }
     let kind = router::detect(sample);
     if allow_mixed
         && !matches!(
@@ -4241,7 +4278,14 @@ fn splice_unit(
         return Ok(UnitEdit::Lossless(proof));
     }
     // A later incompressible text result must not undo earlier verified folds.
-    let line_recipe = sdk.is_none() && counted_lines(compression);
+    let automatic = sdk.is_none()
+        && compression.proxy_tool_folds()
+        && item.role == "tool"
+        && matches!(
+            item.format,
+            InputFormat::PlainText | InputFormat::CommandOutput
+        );
+    let line_recipe = automatic || (sdk.is_none() && counted_lines(compression));
     let allow_inline = sdk.is_some()
         || (matches!(
             item.format,
@@ -4360,6 +4404,13 @@ fn splice_unit(
     };
     let proof = |replacement: &str| {
         replacement.len() < item.content.len()
+            && (!automatic
+                || (replacement.len() <= item.content.len() / 2
+                    && if terminal {
+                        replacement.starts_with(tokenfold_core::transforms::pip::HEADER)
+                    } else {
+                        replacement.starts_with("__tf_lines1__\nLine counts:\n")
+                    }))
             && (!line_recipe
                 || terminal
                 || replacement.starts_with("__tf_lines1__\n")

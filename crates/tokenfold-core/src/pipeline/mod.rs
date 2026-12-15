@@ -2120,9 +2120,18 @@ fn apply_single_transform(
         | TransformId::LineRuns
         | TransformId::TerminalCleanup) => {
             let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
-            transforms::runs::fold_checked(text, id, policy.experimental, || deadline.expired())
-                .map(String::into_bytes)
-                .ok_or_else(|| "compression deadline reached".into())
+            if id == TransformId::TerminalCleanup && policy.proxy_tool_folds() {
+                return Ok(
+                    transforms::pip::fold_pip_checked(text, || deadline.expired())
+                        .map_or_else(|| bytes.to_vec(), String::into_bytes),
+                );
+            }
+            let counted = id == TransformId::LineRuns && policy.proxy_tool_folds();
+            transforms::runs::fold_checked(text, id, policy.experimental || counted, || {
+                deadline.expired()
+            })
+            .map(String::into_bytes)
+            .ok_or_else(|| "compression deadline reached".into())
         }
         TransformId::MixedSections => {
             let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;

@@ -1480,6 +1480,16 @@ fn forwarding_compression_builder(
     adapter: Option<AdapterFormat>,
 ) -> CompressionPolicyBuilder {
     let builder = compression_builder(config, preset, target);
+    if config.representation == Representation::Json
+        && config.disabled_compressors.is_empty()
+        && !config.stabilize
+        && matches!(
+            adapter,
+            Some(AdapterFormat::OpenAiResponses | AdapterFormat::AnthropicMessages)
+        )
+    {
+        return builder.proxy_tool_folds();
+    }
     if config.experimental_line_runs
         && matches!(
             adapter,

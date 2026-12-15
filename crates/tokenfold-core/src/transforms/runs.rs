@@ -15,6 +15,7 @@ const SGR: &str = "__tf_sgr1__\n";
 
 pub(crate) fn is_frame(input: &[u8]) -> bool {
     input.starts_with(HEADER.as_bytes())
+        || input.starts_with(super::pip::HEADER.as_bytes())
         || input.starts_with(PATHS.as_bytes())
         || input.starts_with(LINES.as_bytes())
         || input.starts_with(SGR.as_bytes())
@@ -527,6 +528,9 @@ pub(crate) fn unfold_checked(
     let invalid = || TokenFoldError::InvalidInput("invalid Tokenfold native text frame".into());
     if frame.len() > limit || expired() {
         return Ok(None);
+    }
+    if let Some(body) = frame.strip_prefix(super::pip::HEADER) {
+        return super::pip::unfold(body, limit, expired);
     }
     if let Some(body) = frame.strip_prefix(SGR) {
         return unfold_sgr::<4>(body, limit, expired);

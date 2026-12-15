@@ -99,6 +99,7 @@ pub struct CompressionPolicy {
     /// (currently `diff_compaction`; `log_compaction` was promoted out of `--experimental`
     /// after the Phase 5 fidelity gate, see `modes::ALL_ENTRIES`) at their validated ratio band.
     pub experimental: bool,
+    proxy_tool_folds: bool,
     /// CLI `--enable <id>`: force-enable a specific transform ID even though its preset-matrix
     /// entry doesn't enable it for the current preset. Still requires `experimental` for any
     /// transform whose `ModeEntry.experimental == true` (see `modes::pipeline_for`).
@@ -296,6 +297,13 @@ impl CompressionPolicy {
         }
         scoped.pruning_max_items = cap.or(limits.max_items);
         Some(scoped)
+    }
+
+    #[doc(hidden)]
+    pub fn proxy_tool_folds(&self) -> bool {
+        self.proxy_tool_folds
+            && self.fidelity == Some(Fidelity::Lossless)
+            && !self.disabled.iter().any(|id| id == "native_folds")
     }
 
     #[doc(hidden)]
@@ -627,6 +635,7 @@ pub struct CompressionPolicyBuilder {
     preserve_latest_user_message: Option<bool>,
     disabled: Vec<String>,
     experimental: bool,
+    proxy_tool_folds: bool,
     enable: Vec<String>,
     store_originals: bool,
     retrieval_namespace: Option<String>,
@@ -806,6 +815,12 @@ impl CompressionPolicyBuilder {
         Ok(self)
     }
 
+    #[doc(hidden)]
+    pub fn proxy_tool_folds(mut self) -> Self {
+        self.proxy_tool_folds = true;
+        self.enable("line_runs").enable("terminal_cleanup")
+    }
+
     pub fn experimental(mut self, experimental: bool) -> Self {
         self.experimental = experimental;
         self
@@ -896,6 +911,7 @@ impl CompressionPolicyBuilder {
             preserve_latest_user_message: self.preserve_latest_user_message.unwrap_or(true),
             disabled: self.disabled,
             experimental: self.experimental,
+            proxy_tool_folds: self.proxy_tool_folds,
             enable: self.enable,
             store_originals: self.store_originals,
             retrieval_namespace: self

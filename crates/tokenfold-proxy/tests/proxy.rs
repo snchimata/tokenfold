@@ -7427,7 +7427,7 @@ fn mixed_tool_recipe_factors_repeated_lines_without_changing_the_envelope() {
 }
 
 #[test]
-fn inline_counts_and_paths_require_explicit_flags_and_restore_both_tool_routes() {
+fn dense_counts_and_explicit_folds_restore_both_tool_routes() {
     let flags = [
         "--representation",
         "folded",
@@ -7453,7 +7453,14 @@ fn inline_counts_and_paths_require_explicit_flags_and_restore_both_tool_routes()
         .map(|i| format!("\x1b[1m\x1b[91merror\x1b[0m: invalid symbol {i}\r\n"))
         .collect();
     let unsupported = "\x1b[2Jrefresh output\n".repeat(24);
+    let bar = "━".repeat(40);
+    let rich = format!("  \x1b[90m{bar}\x1b[0m \x1b[32m");
+    let pip = format!("Collecting fern\n\x1b[?25l{rich}0.0/25.4 kB\x1b[0m \x1b[31m?\x1b[0m eta \x1b[36m-:--:--\x1b[0m\r\x1b[2K{rich}25.4/25.4 kB\x1b[0m \x1b[31m1.7 MB/s\x1b[0m eta \x1b[36m0:00:00\x1b[0m\n\x1b[?25hInstalled fern\n").repeat(3);
+    let interrupted = pip.replacen("0.0/", "2.0/", 1);
     for (args, counts, braces, styles) in [
+        (&[][..], true, false, false),
+        (&["--disable", "line_runs"][..], false, false, false),
+        (&["--disable", "native_folds"][..], false, false, false),
         (&flags[..4], false, false, false),
         (&flags[..5], true, false, false),
         (&flags[..], false, false, false),
@@ -7464,19 +7471,28 @@ fn inline_counts_and_paths_require_explicit_flags_and_restore_both_tool_routes()
         (&full[..5], true, true, true),
         (&full[..], true, true, false),
     ] {
-        let (upstream, received) = spawn_echo_upstream_for(10);
-        let proxy = ProxyProcess::start_with_env(
-            &format!("http://{upstream}"),
-            args,
-            &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
-        );
-        for (input, enabled, header) in [
+        let mut cases = vec![
             (text.as_str(), counts, "__tf_lines1__\nLine counts:\n24x "),
             (text.trim_end(), false, ""),
             (paths.as_str(), braces, "Paths (brace expansion v1):\n"),
             (styled.as_str(), styles, "__tf_sgr2__\n"),
             (unsupported.as_str(), false, ""),
-        ] {
+        ];
+        if args.is_empty() || args[0] == "--disable" {
+            cases.push((
+                pip.as_str(),
+                args.is_empty(),
+                tokenfold_core::transforms::pip::HEADER,
+            ));
+            cases.push((interrupted.as_str(), false, ""));
+        }
+        let (upstream, received) = spawn_echo_upstream_for(cases.len() * 2);
+        let proxy = ProxyProcess::start_with_env(
+            &format!("http://{upstream}"),
+            args,
+            &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
+        );
+        for (input, enabled, header) in cases {
             for (route, req, path) in tool_result_requests(input) {
                 let wire = serde_json::to_vec(&req).unwrap();
                 let response = ureq::post(proxy.url(route))

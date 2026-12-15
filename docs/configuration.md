@@ -803,8 +803,17 @@ record and `/health`, even when the package versions match. Older launchers reta
 their previous behavior. Update both binaries and restart the proxy to use the
 new check.
 
-To test inline counts for adjacent identical tool lines on OpenAI Responses
-and Anthropic Messages, use this separate lossless proxy recipe:
+With the default compressor settings, OpenAI Responses and Anthropic Messages
+can compact repeated tool-output lines and complete two-state pip download bars.
+The proxy looks for at least three adjacent identical nonblank lines or a supported
+redraw in the first 16 KiB. It requires newline-terminated text, at least 50%
+byte savings on the tool text and exact restoration. Counts use
+`__tf_lines1__` and progress uses `Pip output (terminal v1):`. Both are inline;
+no retrieval store is needed. Custom compressor selections, explicit disables,
+folded representation and stabilization bypass this automatic policy.
+Use `--disable native_folds` to opt out of automatic tool-text folding.
+
+To try counts on less repetitive output, use the separate lossless proxy recipe:
 
 ```sh
 tokenfold-proxy --representation folded --compressors line_runs --experimental-line-runs
