@@ -1,9 +1,12 @@
 ﻿import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { execFileSync, execSync } from "node:child_process";
+import { execFileSync, execSync, spawn } from "node:child_process";
 import { copyFile, lstat, mkdtemp, mkdir, readFile, readdir, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import { setTimeout } from "node:timers/promises";
 import test from "node:test";
 
 const root = resolve(import.meta.dirname, "..");
@@ -28,6 +31,48 @@ const host = "cli-" + process.platform + "-" + process.arch;
 
 async function digest(path) {
   return createHash("sha256").update(await readFile(path)).digest("hex");
+}
+
+async function measureProxy(executable, cwd, binaryBytes) {
+  const config = join(cwd, "empty.toml");
+  await writeFile(config, "");
+  const started = performance.now();
+  const child = spawn(executable, [
+    "--config", config, "--bind", "127.0.0.1:0", "--launch-stdio", "--stateless",
+    "--no-env-proxy", "--upstream", "https://example.invalid",
+  ], { cwd, timeout: 20000, killSignal: "SIGKILL", stdio: ["pipe", "pipe", "inherit"] });
+  const closed = once(child, "close");
+  try {
+    const lines = createInterface({ input: child.stdout });
+    const [line] = await Promise.race([once(lines, "line"), closed]);
+    assert.equal(typeof line, "string", "proxy exited before readiness");
+    const { bind } = JSON.parse(line);
+    assert.match(bind, /^127\.0\.0\.1:\d+$/);
+    const response = await fetch("http://" + bind + "/readyz", {
+      redirect: "error", signal: AbortSignal.timeout(5000), headers: { Connection: "close" },
+    });
+    assert.equal(response.status, 200);
+    const ready = await response.json();
+    const startupMs = performance.now() - started;
+    assert.equal(ready.ready, true);
+    assert.equal(ready.version, version);
+    await setTimeout(1000);
+    let rssBytes;
+    if (process.platform === "linux") {
+      const status = await readFile(`/proc/${child.pid}/status`, "utf8");
+      rssBytes = Number(/^VmRSS:\s+(\d+) kB$/m.exec(status)?.[1]) * 1024;
+    } else {
+      rssBytes = process.platform === "win32"
+        ? Number(execFileSync("powershell.exe", ["-NoProfile", "-Command", `(Get-Process -Id ${child.pid}).WorkingSet64`]))
+        : Number(execFileSync("ps", ["-o", "rss=", "-p", String(child.pid)])) * 1024;
+    }
+    assert.ok(Number.isSafeInteger(rssBytes) && rssBytes > 0);
+    console.log("Installed proxy footprint:", JSON.stringify({ host, version, binaryBytes, startupMs, rssBytes }));
+  } finally {
+    child.stdin.end();
+    const [code] = await closed;
+    assert.equal(code, 0);
+  }
 }
 
 async function fixture(nativeDir) {
@@ -114,13 +159,16 @@ test("stages the five platforms from one manifest with no public archive sidecar
     assert.ok((await lstat(installed)).isDirectory(), "expected a packed copy, not a link");
     assert.equal(JSON.parse(await readFile(join(installed, "package.json"))).version, version);
     const windows = process.platform === "win32";
+    const binaryBytes = {};
     for (const name of ["tokenfold", "tokenfold-proxy"]) {
       const file = windows ? name + ".exe" : name;
       const expected = await digest(join(nativeDir, file));
       assert.equal(await digest(join(installed, "bin", file)), expected);
       assert.equal(await readFile(join(installed, "bin", file + ".sha256"), "utf8"), expected + "  " + file + "\n");
+      binaryBytes[name] = (await stat(join(installed, "bin", file))).size;
       console.log(host, file, expected);
     }
+    await measureProxy(join(installed, "bin", windows ? "tokenfold-proxy.exe" : "tokenfold-proxy"), cwd, binaryBytes);
     const shim = windows ? "node_modules\\.bin\\tokenfold-proxy.cmd" : "./node_modules/.bin/tokenfold-proxy";
     assert.equal(execSync(shim + " --version", { cwd, encoding: "utf8" }).trim(), "tokenfold-proxy " + version);
     console.log("Installed native npm proxy verified:", host, version);
