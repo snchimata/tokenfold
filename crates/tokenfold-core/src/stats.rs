@@ -1307,7 +1307,7 @@ impl LedgerStore {
     }
 
     fn open_lock(&self) -> io::Result<(PathBuf, File)> {
-        let path = match fs::canonicalize(&self.path) {
+        let path = match canonical_ledger_path(&self.path) {
             Ok(path) => path,
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound
@@ -1390,6 +1390,19 @@ fn open_probe_lock(path: &Path, _before: &fs::Metadata) -> io::Result<File> {
 )))]
 fn open_probe_lock(_path: &Path, _before: &fs::Metadata) -> io::Result<File> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+fn canonical_ledger_path(path: &Path) -> io::Result<PathBuf> {
+    // GC can replace the ledger before we resolve its sidecar. Windows may briefly
+    // deny opening the old name. Retry only lookup, never the append or lock.
+    #[cfg(windows)]
+    for _ in 0..3 {
+        match fs::canonicalize(path) {
+            Err(error) if error.raw_os_error() == Some(5) => std::thread::yield_now(),
+            result => return result,
+        }
+    }
+    fs::canonicalize(path)
 }
 
 fn ledger_sidecar(path: &Path, suffix: &str) -> PathBuf {
