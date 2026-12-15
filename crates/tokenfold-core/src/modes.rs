@@ -292,7 +292,10 @@ pub static ALL_ENTRIES: &[ModeEntry] = &[
         task_scopes: &[TaskScope::All],
         applicable_formats: &[InputFormat::PlainText, InputFormat::CommandOutput],
     },
-    NATIVE_TEXT_FOLD,
+    ModeEntry {
+        version: "1.1.0",
+        ..NATIVE_TEXT_FOLD
+    },
     ModeEntry {
         transform_id: TransformId::TableFold,
         ..NATIVE_TEXT_FOLD

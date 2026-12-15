@@ -1486,7 +1486,16 @@ fn forwarding_compression_builder(
             Some(AdapterFormat::OpenAiResponses | AdapterFormat::AnthropicMessages)
         )
     {
-        return builder.enable("line_runs").experimental(true);
+        let mut builder = builder.enable("line_runs").experimental(true);
+        // The explicit compressor allowlist disables every omitted transform.
+        if !config
+            .disabled_compressors
+            .iter()
+            .any(|id| matches!(id.as_str(), "path_fold" | "native_folds"))
+        {
+            builder = builder.enable("path_fold");
+        }
+        return builder;
     }
     if config.mixed_tool_results
         && matches!(

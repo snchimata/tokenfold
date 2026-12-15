@@ -183,11 +183,13 @@ fn main() {
             && sources["compressors"] == ProxySource::Flag
             && cli.representation == tokenfold_core::Representation::Folded
             && cli.fidelity == "lossless"
-            && cli.compressors == ["line_runs"]
+            && (cli.compressors == ["line_runs"]
+                || cli.compressors == ["line_runs", "path_fold"]
+                || cli.compressors == ["path_fold", "line_runs"])
             && !cli.stabilize)
     {
         eprintln!(
-            "error: --experimental-line-runs requires --representation folded --compressors line_runs and lossless fidelity without stabilization"
+            "error: --experimental-line-runs requires --representation folded --compressors line_runs (optionally with path_fold) and lossless fidelity without stabilization"
         );
         std::process::exit(2);
     }

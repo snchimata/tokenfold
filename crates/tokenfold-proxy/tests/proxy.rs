@@ -6764,7 +6764,7 @@ fn enabling_observations_shrinks_only_the_tool_result() {
     let expected = host_feature_digest(&proxy);
     assert_eq!(
         expected,
-        "3d7fa23ad5a116334cc1e8bc219590411afb50498c246e7ed02e094ed81cea58"
+        "af5e461f968e5177380f8285bd0b3dba7c9d995ea67398bea7dce76a3ad43e70"
     );
     assert_eq!(
         response.headers()["x-tokenfold-feature-digest"]
@@ -7427,7 +7427,7 @@ fn mixed_tool_recipe_factors_repeated_lines_without_changing_the_envelope() {
 }
 
 #[test]
-fn inline_counts_require_explicit_flags_and_restore_both_tool_routes() {
+fn inline_counts_and_paths_require_explicit_flags_and_restore_both_tool_routes() {
     let flags = [
         "--representation",
         "folded",
@@ -7437,19 +7437,35 @@ fn inline_counts_require_explicit_flags_and_restore_both_tool_routes() {
         "--disable",
         "line_runs",
     ];
-    let text = "src/jobs/reader.rs:17: retry\n".repeat(24);
-    for (args, enabled) in [
-        (&flags[..4], false),
-        (&flags[..5], true),
-        (&flags[..], false),
+    let mut both = flags;
+    both[3] = "line_runs,path_fold";
+    both[6] = "path_fold";
+    let mut neither = both;
+    neither[6] = "native_folds";
+    let text = "INFO file=src/jobs/reader.rs status=retry\n".repeat(24);
+    let paths: String = (0..24)
+        .map(|i| format!("src/jobs/worker/handlers/reader_{i}.rs\n"))
+        .collect();
+    for (args, counts, braces) in [
+        (&flags[..4], false, false),
+        (&flags[..5], true, false),
+        (&flags[..], false, false),
+        (&both[..4], false, false),
+        (&both[..5], true, true),
+        (&both[..], true, false),
+        (&neither[..], false, false),
     ] {
-        let (upstream, received) = spawn_echo_upstream_for(4);
+        let (upstream, received) = spawn_echo_upstream_for(6);
         let proxy = ProxyProcess::start_with_env(
             &format!("http://{upstream}"),
             args,
             &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
         );
-        for input in [text.as_str(), text.trim_end()] {
+        for (input, enabled, header) in [
+            (text.as_str(), counts, "__tf_lines1__\nLine counts:\n24x "),
+            (text.trim_end(), false, ""),
+            (paths.as_str(), braces, "Paths (brace expansion v1):\n"),
+        ] {
             for (route, req, path) in tool_result_requests(input) {
                 let wire = serde_json::to_vec(&req).unwrap();
                 let response = ureq::post(proxy.url(route))
@@ -7458,14 +7474,14 @@ fn inline_counts_require_explicit_flags_and_restore_both_tool_routes() {
                     .unwrap();
                 assert_eq!(body_text(response), r#"{"echo":true}"#);
                 let sent = received.lock().unwrap();
-                if !enabled || !input.ends_with('\n') {
+                if !enabled {
                     assert_eq!(*sent, wire);
                     continue;
                 }
                 let mut restored: serde_json::Value = serde_json::from_slice(&sent).unwrap();
                 let item = restored.pointer_mut(path).unwrap();
                 let frame = item.as_str().unwrap();
-                assert!(frame.starts_with("__tf_lines1__\nLine counts:\n24x "));
+                assert!(frame.starts_with(header));
                 assert!(sent.len() < wire.len());
                 *item = String::from_utf8(
                     tokenfold_core::decode(frame.as_bytes(), tokenfold_core::DecodeFormat::Auto)

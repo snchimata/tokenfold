@@ -4241,12 +4241,12 @@ fn splice_unit(
         return Ok(UnitEdit::Lossless(proof));
     }
     // A later incompressible text result must not undo earlier verified folds.
-    let counts_only = sdk.is_none() && counted_lines(compression);
+    let line_recipe = sdk.is_none() && counted_lines(compression);
     let allow_inline = sdk.is_some()
         || (matches!(
             item.format,
             InputFormat::PlainText | InputFormat::CommandOutput
-        ) && (lossless_mixed(compression) || counts_only));
+        ) && (lossless_mixed(compression) || line_recipe));
     let mut omission_blocked = None;
     let sdk_tool = sdk
         .as_ref()
@@ -4344,8 +4344,12 @@ fn splice_unit(
         .unwrap_or(compression);
     let proof = |replacement: &str| {
         replacement.len() < item.content.len()
-            // The proxy experiment qualifies inline counts, not dictionary fallback.
-            && (!counts_only || replacement.starts_with("__tf_lines1__\n"))
+            // Neither experimental transform qualifies dictionary fallback.
+            && (!line_recipe
+                || replacement.starts_with("__tf_lines1__\n")
+                || (replacement.starts_with("Paths (brace expansion v1):\n")
+                    && policy.enable.iter().any(|id| id == "path_fold")
+                    && !policy.disabled.iter().any(|id| id == "path_fold")))
             && proves_text_replacement(
                 item.content,
                 replacement,

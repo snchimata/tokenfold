@@ -420,7 +420,7 @@ mod tests {
             .fidelity(Fidelity::Lossless)
             .build()
             .unwrap();
-        // The ordered digest includes disabled features, including line_runs 1.1.
+        // The ordered digest includes disabled features, including path_fold 1.1.
         let snapshot = snapshot(&policy);
         let table = snapshot
             .features
@@ -431,7 +431,7 @@ mod tests {
         assert!(!table.enabled);
         assert_eq!(
             snapshot.feature_digest,
-            "9eb45c1622ae741b3537359d0833d748f5911d762f2616743b1e91c1eeace246"
+            "036884d5f8517f3cc1e4db68cd2ff4eaba18b2811126d622d4ba7f709f6c7c69"
         );
     }
 

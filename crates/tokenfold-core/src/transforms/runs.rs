@@ -8,12 +8,14 @@ use serde::{Deserialize, Serialize};
 use crate::{TokenFoldError, modes::TransformId};
 
 pub(crate) const HEADER: &str = "__tf_nativefold1__\n";
+const PATHS: &str = "Paths (brace expansion v1):\n";
 const LINES: &str = "__tf_lines1__\nLine counts:\n";
 const SHORT_SGR: &str = "__tf_sgr2__\n";
 const SGR: &str = "__tf_sgr1__\n";
 
 pub(crate) fn is_frame(input: &[u8]) -> bool {
     input.starts_with(HEADER.as_bytes())
+        || input.starts_with(PATHS.as_bytes())
         || input.starts_with(LINES.as_bytes())
         || input.starts_with(SGR.as_bytes())
         || input.starts_with(SHORT_SGR.as_bytes())
@@ -53,6 +55,10 @@ pub(crate) fn fold_checked(
     match kind {
         TransformId::TerminalCleanup => fold_controls(input, &expired, experimental),
         TransformId::TableFold => fold_table(input, &expired),
+        // Dictionary fallback can consume log lines containing paths before line_runs.
+        TransformId::PathFold if experimental => {
+            brace_paths(input, &expired).or_else(|| (!expired()).then(|| input.into()))
+        }
         TransformId::PathFold => fold_paths(input, &expired),
         TransformId::LineRuns => fold_runs(
             input,
@@ -315,6 +321,55 @@ fn fold_table(input: &str, expired: &impl Fn() -> bool) -> Option<String> {
     encode(input, &dictionary, &parts, expired)
 }
 
+fn path_component(s: &str) -> bool {
+    !matches!(s, "" | "." | "..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+// Preserve order, duplicates and singleton paths. No shell or glob evaluation.
+fn brace_paths(input: &str, expired: &impl Fn() -> bool) -> Option<String> {
+    let mut rows = input.strip_suffix('\n')?.split('\n').peekable();
+    let mut out = String::from(PATHS);
+    while let Some(row) = rows.next() {
+        if expired() {
+            return None;
+        }
+        let (dir, name) = row.rsplit_once('/')?;
+        if !dir.split('/').all(path_component) || !path_component(name) {
+            return None;
+        }
+        out.push_str(dir);
+        out.push('/');
+        let mut grouped = false;
+        while let Some(next) =
+            rows.next_if(|s| s.rsplit_once('/').is_some_and(|(parent, _)| parent == dir))
+        {
+            if expired() {
+                return None;
+            }
+            let sibling = &next[dir.len() + 1..];
+            if !path_component(sibling) {
+                return None;
+            }
+            if !grouped {
+                out.push('{');
+                out.push_str(name);
+                grouped = true;
+            }
+            out.push(',');
+            out.push_str(sibling);
+        }
+        if grouped {
+            out.push('}');
+        } else {
+            out.push_str(name);
+        }
+        out.push('\n');
+    }
+    (out.len() < input.len()).then_some(out)
+}
+
 fn fold_paths(input: &str, expired: &impl Fn() -> bool) -> Option<String> {
     let mut parts = Vec::new();
     let mut dictionary = Vec::new();
@@ -501,6 +556,43 @@ pub(crate) fn unfold_checked(
         }
         true
     };
+    if let Some(body) = frame.strip_prefix(PATHS) {
+        let mut previous = None;
+        for row in body.strip_suffix('\n').ok_or_else(invalid)?.split('\n') {
+            if expired() {
+                return Ok(None);
+            }
+            let (dir, leaf) = row.rsplit_once('/').ok_or_else(invalid)?;
+            if previous == Some(dir) || !dir.split('/').all(path_component) {
+                return Err(invalid());
+            }
+            previous = Some(dir);
+            let names = if leaf.contains(',') {
+                leaf.strip_prefix('{')
+                    .and_then(|s| s.strip_suffix('}'))
+                    .ok_or_else(invalid)?
+            } else {
+                leaf
+            };
+            for name in names.split(',') {
+                if !path_component(name) {
+                    return Err(invalid());
+                }
+                if !fits(bytes.len(), dir.len() + name.len() + 2)
+                    || !append(&mut bytes, dir.as_bytes(), &mut expired)
+                    || !append(&mut bytes, b"/", &mut expired)
+                    || !append(&mut bytes, name.as_bytes(), &mut expired)
+                    || !append(&mut bytes, b"\n", &mut expired)
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        if bytes.len() <= frame.len() {
+            return Err(invalid());
+        }
+        return Ok((!expired()).then_some(bytes));
+    }
     if let Some(body) = frame.strip_prefix(LINES) {
         if !body.ends_with('\n') || body.contains('\0') {
             return Err(invalid());
@@ -579,6 +671,57 @@ pub(crate) fn unfold_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brace_paths_preserve_order_and_reject_ambiguous_entries() {
+        let dir = "workspace/packages/components/widgets";
+        let input = format!("{dir}/one.rs\n{dir}/two.rs\n{dir}/two.rs\nother/q\n{dir}/last\n");
+        let frame = fold_checked(&input, TransformId::PathFold, true, || false).unwrap();
+        assert_eq!(
+            frame,
+            format!("{PATHS}{dir}/{{one.rs,two.rs,two.rs}}\nother/q\n{dir}/last\n")
+        );
+        assert_eq!(
+            unfold_checked(&frame, input.len(), || false)
+                .unwrap()
+                .unwrap(),
+            input.as_bytes()
+        );
+        assert!(
+            unfold_checked(&frame, input.len() - 1, || false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !fold_checked(&input, TransformId::PathFold, false, || false)
+                .unwrap()
+                .starts_with(PATHS)
+        );
+        for bad in ["a,b", "a}", "a b", "..", "a\\b", "x\r", "λ"] {
+            assert!(brace_paths(&format!("{input}{dir}/{bad}\n"), &|| false).is_none());
+        }
+        for bad in [
+            "a,b",
+            "{a}",
+            "{a,}",
+            "{../a,b}",
+            "{a,..}",
+            "{a,{b}}",
+            "{a,b}\n../dir/q",
+        ] {
+            assert!(unfold_checked(&format!("{PATHS}{dir}/{bad}\n"), 4096, || false).is_err());
+        }
+        let large = format!("{PATHS}{dir}/{{{}z}}\n", "a,".repeat(500));
+        let mut polls = 0;
+        assert!(
+            unfold_checked(&large, 65536, || {
+                polls += 1;
+                polls > 3
+            })
+            .unwrap()
+            .is_none()
+        );
+    }
 
     #[test]
     fn counted_lines_are_opt_in_and_bounded() {

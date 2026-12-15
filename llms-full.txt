@@ -1111,10 +1111,13 @@ and Anthropic Messages, use this separate lossless proxy recipe:
 tokenfold-proxy --representation folded --compressors line_runs --experimental-line-runs
 ```
 
-All three flags must be explicit. The allowlist must contain only `line_runs`.
+All three flags must be explicit. For adjacent sibling paths, use
+`--compressors line_runs,path_fold` instead. No other compressors may be
+added to this recipe. Disabling `path_fold` keeps just the line counts.
 Disabling `line_runs` or `native_folds` still wins. This experiment leaves
 unterminated lines unchanged and requires a decoder that supports
-`__tf_lines1__`. Counts are visible to the model and can affect answers.
+`__tf_lines1__` and, when enabled, `Paths (brace expansion v1):`.
+Both formats are visible to the model and can affect answers.
 
 For lossless OpenAI Responses and Anthropic Messages tool results, these proxy
 flags opt into mixed text and log folding. Use both flags on the
@@ -3194,6 +3197,13 @@ only replace the input when they save tokens; `restore` reproduces the original
 bytes, including line endings. In the CLI, opt in with `--enable <id>` and
 recover with `tokenfold decode`. SDK `disable=["native_folds"]` or CLI
 `--disable native_folds` disables all five, including `search_fold` and `table_fold`.
+
+With `--enable path_fold --experimental`, LF-terminated relative path
+listings can use the reserved heading `Paths (brace expansion v1):`.
+Adjacent siblings appear as `src/{a.rs,b.rs}`. Only ASCII letters, digits,
+dots, underscores and hyphens are accepted within components, excluding
+`.` and `..`. This is data, not a shell command. Use a compatible decoder.
+Without experimental mode, path folding retains the dictionary format.
 
 With `--enable line_runs --experimental`, newline-terminated output can use
 `__tf_lines1__`: each complete line follows its occurrence count in input order.

@@ -520,6 +520,13 @@ bytes, including line endings. In the CLI, opt in with `--enable <id>` and
 recover with `tokenfold decode`. SDK `disable=["native_folds"]` or CLI
 `--disable native_folds` disables all five, including `search_fold` and `table_fold`.
 
+With `--enable path_fold --experimental`, LF-terminated relative path
+listings can use the reserved heading `Paths (brace expansion v1):`.
+Adjacent siblings appear as `src/{a.rs,b.rs}`. Only ASCII letters, digits,
+dots, underscores and hyphens are accepted within components, excluding
+`.` and `..`. This is data, not a shell command. Use a compatible decoder.
+Without experimental mode, path folding retains the dictionary format.
+
 With `--enable line_runs --experimental`, newline-terminated output can use
 `__tf_lines1__`: each complete line follows its occurrence count in input order.
 Use a decoder that supports this frame before opting in. Without experimental
