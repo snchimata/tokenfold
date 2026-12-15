@@ -58,6 +58,9 @@ pub(super) fn prepare(
                     "trim_unavailable"
                 }
             })?;
+    if max_restore_bytes_from_env().is_some_and(|limit| trimmed.original.len() > limit) {
+        return Err("trim_unavailable");
+    }
     let before = ByteHeuristicEstimator.count_bytes(body);
     let after = ByteHeuristicEstimator.count_bytes(&trimmed.bytes);
     if after >= before {

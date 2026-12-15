@@ -5515,6 +5515,45 @@ fn trim_chat_preserves_system_and_retrieves_the_exact_dropped_turn() {
 }
 
 #[test]
+fn trim_chat_skips_without_storing_when_original_exceeds_restore_limit() {
+    use tokenfold_core::retrieval_store::{RetrievalOutcome, RetrievalStore, hex_sha256};
+
+    let root = unique_temp_path("trim-restore-limit");
+    let mut flags = TRIM_FLAGS.to_vec();
+    flags.extend(["--retrieval-store-path", root.to_str().unwrap()]);
+    let (upstream, received) = spawn_echo_upstream();
+    let proxy = ProxyProcess::start_with_env(
+        &format!("http://{upstream}"),
+        &flags,
+        &[
+            ("TOKENFOLD_RETRIEVAL_AUTHORIZED_NAMESPACES", "trim-test"),
+            ("TOKENFOLD_RETRIEVAL_MAX_RESTORE_BYTES", "1"),
+            ("TOKENFOLD_POLICY_DEADLINE_MS", "1000"),
+        ],
+    );
+    let (input, original) = trim_chat();
+    let response = ureq::post(proxy.url("/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .header("X-TokenFold-Keep-Last-Turns", "1")
+        .header("X-TokenFold-Store-Originals", "true")
+        .header("X-TokenFold-Retrieve-Store", "trim-test")
+        .send(input.as_bytes())
+        .unwrap();
+    assert!(!response.headers().contains_key("x-tokenfold-trimmed-turns"));
+    assert_eq!(body_text(response), r#"{"echo":true}"#);
+    assert_eq!(*received.lock().unwrap(), input.as_bytes());
+    drop(proxy);
+    let hash = hex_sha256(original.as_bytes());
+    assert_eq!(
+        RetrievalStore::filesystem(&root).retrieve(&hash, "trim-test"),
+        RetrievalOutcome::Missing
+    );
+    if root.exists() {
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn trim_chat_requires_operator_opt_in_valid_count_and_explicit_storage_consent() {
     let (upstream, received) = spawn_echo_upstream_for(2);
     let base = format!("http://{upstream}");
