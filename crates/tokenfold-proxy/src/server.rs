@@ -1485,16 +1485,16 @@ fn forwarding_compression_builder(
             Some(AdapterFormat::OpenAiResponses | AdapterFormat::AnthropicMessages)
         )
     {
-        let builder = builder.enable("mixed_sections");
-        if config
-            .disabled_compressors
-            .iter()
-            .any(|id| id == "terminal_cleanup")
-        {
-            builder
-        } else {
-            builder.enable("terminal_cleanup")
+        let mut builder = builder.enable("mixed_sections");
+        for id in [
+            "terminal_cleanup",
+            tokenfold_core::transforms::json_fold::FIXED_ID,
+        ] {
+            if !config.disabled_compressors.iter().any(|value| value == id) {
+                builder = builder.enable(id);
+            }
         }
+        builder
     } else if adapter == Some(AdapterFormat::GeminiGenerateContent) {
         builder.role_policy(tokenfold_core::budget::RolePolicy {
             frozen_prefix_messages: config.role_policy.frozen_prefix_messages,

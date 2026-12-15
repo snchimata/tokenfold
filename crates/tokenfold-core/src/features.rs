@@ -8,7 +8,7 @@ pub use crate::modes::FeatureReason;
 use crate::modes::{ALL_ENTRIES, REDACTION_ID, REDACTION_VERSION};
 use crate::pipeline::{mode_label, task_scope_label};
 use crate::retrieval_store::hex_sha256;
-use crate::transforms::json_prune;
+use crate::transforms::{json_fold, json_prune};
 
 pub const SNAPSHOT_VERSION: &str = "1.0";
 
@@ -211,6 +211,27 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
         );
         status.max_savings_ratio = Some(max_ratio);
         features.push(status);
+        if entry.transform_id.as_str() == json_fold::TRANSFORM_ID
+            && policy.enable.iter().any(|id| id == json_fold::FIXED_ID)
+        {
+            let reason = if policy.disabled.iter().any(|id| id == json_fold::FIXED_ID) {
+                FeatureReason::Disabled
+            } else if !reason.is_enabled() {
+                reason
+            } else if policy.fidelity != Some(Fidelity::Lossless) {
+                FeatureReason::FidelityDenied
+            } else if policy.representation != Some(Representation::Folded) {
+                FeatureReason::RepresentationDenied
+            } else {
+                FeatureReason::Explicit
+            };
+            features.push(FeatureStatus::new(
+                json_fold::FIXED_ID,
+                "1.0.0",
+                false,
+                reason,
+            ));
+        }
     }
     let pruning = if policy
         .disabled

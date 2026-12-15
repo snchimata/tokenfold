@@ -60,6 +60,23 @@ def test_responses_fold_preserves_prefix_and_restores_each_output(kind, folded):
             assert {u["path"]: u["sha256_after"] for u in units} == changed
 
 
+def test_fixed_columns_require_opt_in_and_restore_ordered_json():
+    rows = [{"region": "north-east", "id": i, "ready": True} for i in range(36)]
+    text = json.dumps(rows, separators=(",", ":"))
+    request = {"model": "gpt-4o", "input": [
+        {"type": "function_call", "call_id": "c1", "name": "list_routes", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c1", "output": text},
+    ]}
+    base = ["mixed_sections", "log_field_fold", "json_minify", "json_field_fold"]
+    for extra in ([], ["json_fixed_columns"]):
+        prepared = tokenfold.prepare_request(
+            request, protocol="openai_responses", representation="folded", compressors=base + extra
+        )
+        output = prepared.output["input"][1]["output"]
+        assert ("fixed_v1" in output) == bool(extra)
+        assert tokenfold.restore(output) == text
+
+
 def test_restore_published_0_6_2_sdk_fold():
     from hashlib import sha256
 

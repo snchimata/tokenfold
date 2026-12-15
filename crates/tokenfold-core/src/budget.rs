@@ -784,6 +784,7 @@ impl CompressionPolicyBuilder {
                 crate::transforms::json_prune::TRANSFORM_ID,
                 crate::transforms::json_string_offload::TRANSFORM_ID,
                 crate::transforms::json_numeric_summary::ID,
+                crate::transforms::json_fold::FIXED_ID,
                 crate::modes::CROSS_TURN_DEDUP_ID,
                 crate::transforms::text_select::TRANSFORM_ID,
                 crate::transforms::record_select::TRANSFORM_ID,

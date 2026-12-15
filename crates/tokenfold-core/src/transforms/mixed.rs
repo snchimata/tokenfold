@@ -208,7 +208,8 @@ fn fold_json(
     if fold_columns
         && let Some(value) = parse_unambiguous_json_checked(&compact, expired).ok()?
         && crate::codec::contains_folded_frame_checked(&value, &mut { expired }) == Some(false)
-        && let Some(folded) = json_fold::fold_columns_checked(&compact, true, expired).ok()?
+        && let Some(folded) =
+            json_fold::fold_columns_checked(&compact, json_fold::Columns::Ordered, expired).ok()?
         && folded.len() < compact.len()
         && json_fold::unfold_json_limited_checked(&folded, compact.len(), expired)
             .ok()

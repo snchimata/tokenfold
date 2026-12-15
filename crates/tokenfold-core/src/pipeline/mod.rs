@@ -2056,9 +2056,18 @@ fn apply_single_transform(
         TransformId::JsonMinify => transforms::json::minify_json(bytes).map_err(|e| e.to_string()),
         TransformId::JsonFieldFold => {
             if policy.representation == Some(Representation::Folded) {
+                use transforms::json_fold::{Columns, FIXED_ID};
+                let layout = if policy.fidelity == Some(Fidelity::Lossless)
+                    && policy.enable.iter().any(|id| id == FIXED_ID)
+                    && !policy.disabled.iter().any(|id| id == FIXED_ID)
+                {
+                    Columns::Fixed
+                } else {
+                    Columns::Ordered
+                };
                 transforms::json_fold::fold_columns_checked(
                     bytes,
-                    true,
+                    layout,
                     deadline.json_tree_expired(),
                 )
                 .map_err(|e| e.to_string())?

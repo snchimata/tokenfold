@@ -1,4 +1,5 @@
-//! A bucket ID plus inline cells per row. Shape metadata maps union columns to row positions.
+//! Sparse rows carry a bucket ID and inline cells. Fixed layouts share invariant
+//! scalars across all rows, so only the remaining cells are stored inline.
 
 use std::collections::{HashMap, HashSet};
 
@@ -8,7 +9,8 @@ use super::{COLS, MIN_ROWS, ROWS};
 
 pub(super) const SHAPES: &str = "__tf_shapes__";
 const ABSENT: i64 = -1;
-const MAX_COLUMNS: usize = 128;
+pub(super) const FIXED_V1: &str = "fixed_v1";
+pub(super) const MAX_COLUMNS: usize = 128;
 const MAX_SHAPES: usize = 128;
 
 pub(crate) fn is_sparse_frame(map: &Map<String, Value>) -> bool {
@@ -191,11 +193,27 @@ fn digits(value: usize) -> usize {
     value.checked_ilog10().map_or(1, |n| n as usize + 1)
 }
 
-pub(super) type Column<'a> = (&'a str, usize);
+#[derive(Clone, Copy)]
+pub(super) enum Cell<'a> {
+    Inline(usize),
+    Fixed(&'a Value),
+}
+
+impl<'a> Cell<'a> {
+    pub(super) fn get(self, row: &'a [Value]) -> &'a Value {
+        match self {
+            Self::Inline(i) => &row[i],
+            Self::Fixed(value) => value,
+        }
+    }
+}
+
+pub(super) type Column<'a> = (&'a str, Cell<'a>);
 
 pub(super) struct Frame<'a> {
     pub(super) rows: &'a [Value],
     shapes: Vec<Vec<Column<'a>>>,
+    fixed_count: usize,
 }
 
 impl<'a> Frame<'a> {
@@ -204,14 +222,8 @@ impl<'a> Frame<'a> {
         expired: &mut impl FnMut() -> bool,
     ) -> Option<Self> {
         let columns = fields.get(COLS)?.as_array()?;
-        let shapes = fields.get(SHAPES)?.as_array()?;
         let rows = fields.get(ROWS)?.as_array()?;
-        if columns.is_empty()
-            || columns.len() > MAX_COLUMNS
-            || shapes.is_empty()
-            || shapes.len() > MAX_SHAPES
-            || rows.len() < MIN_ROWS
-        {
+        if columns.is_empty() || columns.len() > MAX_COLUMNS || rows.len() < MIN_ROWS {
             return None;
         }
         let mut names_seen = HashSet::new();
@@ -222,6 +234,67 @@ impl<'a> Frame<'a> {
                 (!expired() && names_seen.insert(name)).then_some(name)
             })
             .collect::<Option<Vec<_>>>()?;
+        let (shapes, fixed_count) = match fields.get(SHAPES)? {
+            Value::Object(meta) if meta.len() == 1 => {
+                let fixed = meta.get(FIXED_V1)?.as_array()?;
+                if fixed.is_empty() || fixed.len() > columns.len() {
+                    return None;
+                }
+                let mut constants = vec![None; columns.len()];
+                let mut next = 0;
+                for pair in fixed {
+                    let [index, value] = pair.as_array()?.as_slice() else {
+                        return None;
+                    };
+                    let index = usize::try_from(index.as_u64()?).ok()?;
+                    if expired() || index < next || value.is_object() || value.is_array() {
+                        return None;
+                    }
+                    *constants.get_mut(index)? = Some(value);
+                    next = index + 1;
+                }
+                let mut inline = 0;
+                let layout = columns
+                    .into_iter()
+                    .zip(constants)
+                    .map(|(name, value)| {
+                        let cell = match value {
+                            Some(value) => Cell::Fixed(value),
+                            None => {
+                                let cell = Cell::Inline(inline);
+                                inline += 1;
+                                cell
+                            }
+                        };
+                        (name, cell)
+                    })
+                    .collect();
+                (vec![layout], fixed.len())
+            }
+            Value::Array(shapes) if !shapes.is_empty() && shapes.len() <= MAX_SHAPES => {
+                (Self::layouts(&columns, shapes, expired)?, 0)
+            }
+            _ => return None,
+        };
+        let frame = Self {
+            rows,
+            shapes,
+            fixed_count,
+        };
+        for row in rows {
+            if expired() {
+                return None;
+            }
+            frame.row(row)?;
+        }
+        Some(frame)
+    }
+
+    fn layouts(
+        columns: &[&'a str],
+        shapes: &[Value],
+        expired: &mut impl FnMut() -> bool,
+    ) -> Option<Vec<Vec<Column<'a>>>> {
         let mut layouts = Vec::with_capacity(shapes.len());
         for shape in shapes {
             let shape = shape.as_array()?.as_slice();
@@ -241,7 +314,7 @@ impl<'a> Frame<'a> {
                 let ordinal = usize::try_from(ordinal).ok()?;
                 if positions
                     .get_mut(ordinal)?
-                    .replace((name, ordinal))
+                    .replace((name, Cell::Inline(ordinal)))
                     .is_some()
                 {
                     return None;
@@ -256,21 +329,16 @@ impl<'a> Frame<'a> {
                     .collect::<Option<Vec<_>>>()?,
             );
         }
-        let frame = Self {
-            rows,
-            shapes: layouts,
-        };
-        for row in rows {
-            if expired() {
-                return None;
-            }
-            frame.row(row)?;
-        }
-        Some(frame)
+        Some(layouts)
     }
 
     pub(super) fn row(&self, row: &'a Value) -> Option<(&[Column<'a>], &'a [Value])> {
-        let (bucket, cells) = row.as_array()?.split_first()?;
+        let row = row.as_array()?;
+        if self.fixed_count != 0 {
+            let columns = &self.shapes[0];
+            return (columns.len() - self.fixed_count == row.len()).then_some((columns, row));
+        }
+        let (bucket, cells) = row.split_first()?;
         let bucket = usize::try_from(bucket.as_u64()?).ok()?;
         let columns = self.shapes.get(bucket)?;
         (columns.len() == cells.len()).then_some((columns, cells))

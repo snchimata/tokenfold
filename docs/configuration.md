@@ -1969,6 +1969,13 @@ references are published inside these frames. For recovery, pass just the
 JSON command body or the unescaped MCP text value to `tokenfold decode --from json -`.
 Decoding the entire Responses request does not expand these inner folds.
 
+For repeated JSON records, append `json_fixed_columns` to the four compressors
+above to store constant scalar fields once. This requires lossless folded
+output. The `fixed_v1` layout records zero-based column indices and values in
+`__tf_shapes__`; each row contains just the remaining cells in order. Use
+only with a decoder that supports `fixed_v1`. Older versions may reject the
+frame or return it unchanged. Omit this ID to retain the prior layout.
+
 By default, Responses WebSocket upgrades receive a local `426` after admission
 so compatible clients retry over HTTP/SSE. For a trusted non-browser client,
 run `tokenfold-proxy --upstream https://api.openai.com --websocket-relay`.

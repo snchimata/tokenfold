@@ -449,6 +449,7 @@ fn prepare_policy(
                     | crate::transforms::config::TRANSFORM_ID
                     | crate::transforms::table::TRANSFORM_ID
                     | crate::transforms::mixed::ID
+                    | crate::transforms::json_fold::FIXED_ID
                     | crate::transforms::scalar_array::ID
                     | crate::transforms::json_numeric_summary::ID
                     | crate::modes::CROSS_TURN_DEDUP_ID

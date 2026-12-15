@@ -666,6 +666,13 @@ This keeps the original search text recoverable byte for byte. For folded
 JSON, compare the restored values and key order, not whitespace. Use this
 only when the consumer accepts folded rows instead of the original JSON shape.
 
+For repeated JSON records, append `json_fixed_columns` to the four compressors
+above to store constant scalar fields once. This requires lossless folded
+output. The `fixed_v1` layout records zero-based column indices and values in
+`__tf_shapes__`; each row contains just the remaining cells in order. Use
+only with a decoder that supports `fixed_v1`. Older versions may reject the
+frame or return it unchanged. Omit this ID to retain the prior layout.
+
 Provider preparation can opt into `compressors: ["cross_turn_dedup"]` to
 reference verbatim line blocks in earlier live tool results in the same request.
 It does not edit the frozen prefix or use a retrieval store. The whole request

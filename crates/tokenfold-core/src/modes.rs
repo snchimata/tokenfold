@@ -394,6 +394,7 @@ pub fn validate_compressor_id(id: &str, disable: bool) -> Result<(), String> {
     } else if !matches!(
         id,
         crate::transforms::json_prune::TRANSFORM_ID
+            | crate::transforms::json_fold::FIXED_ID
             | CROSS_TURN_DEDUP_ID
             | crate::transforms::json_string_offload::TRANSFORM_ID
             | crate::transforms::json_numeric_summary::ID

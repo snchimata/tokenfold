@@ -7292,6 +7292,61 @@ fn tool_result_requests(text: &str) -> [(&'static str, serde_json::Value, &'stat
 }
 
 #[test]
+fn fixed_columns_require_an_explicit_recipe_and_restore_both_tool_formats() {
+    use serde_json::{Value, json};
+    let base = "mixed_sections,log_field_fold,json_minify,json_field_fold";
+    let recipe = format!("{base},json_fixed_columns");
+    let args = [
+        "--representation",
+        "folded",
+        "--compressors",
+        &recipe,
+        "--disable",
+        "json_fixed_columns",
+    ];
+    let rows = (0..36)
+        .map(|id| json!({"region":"north-east","id":id,"state":"ready","slot":id+1}))
+        .collect::<Vec<_>>();
+    let text = serde_json::to_string(&rows).unwrap();
+    for (flags, enabled) in [
+        (&args[..4], true),
+        (&args[..], false),
+        (
+            &["--representation", "folded", "--compressors", base][..],
+            false,
+        ),
+    ] {
+        let (upstream, received) = spawn_echo_upstream_for(2);
+        let proxy = ProxyProcess::start_with_env(
+            &format!("http://{upstream}"),
+            flags,
+            &[("TOKENFOLD_POLICY_DEADLINE_MS", "1000")],
+        );
+        for (route, req, path) in tool_result_requests(&text) {
+            let wire = serde_json::to_vec(&req).unwrap();
+            let response = ureq::post(proxy.url(route))
+                .header("Content-Type", "application/json")
+                .send(wire.as_slice())
+                .unwrap();
+            assert_eq!(body_text(response), r#"{"echo":true}"#);
+            let sent = received.lock().unwrap();
+            let mut restored: Value = serde_json::from_slice(&sent).unwrap();
+            let item = restored.pointer_mut(path).unwrap();
+            let folded = item.as_str().unwrap();
+            assert_eq!(folded.contains("fixed_v1"), enabled, "{route} {flags:?}");
+            assert!(folded.len() < text.len());
+            *item = String::from_utf8(
+                tokenfold_core::decode(folded.as_bytes(), tokenfold_core::DecodeFormat::Json)
+                    .unwrap(),
+            )
+            .unwrap()
+            .into();
+            assert_eq!(restored, req);
+        }
+    }
+}
+
+#[test]
 fn mixed_tool_recipe_factors_repeated_lines_without_changing_the_envelope() {
     use serde_json::Value;
     use tokenfold_core::{DecodeFormat, decode};
