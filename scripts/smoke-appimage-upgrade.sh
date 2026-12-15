@@ -24,6 +24,8 @@ test "$("./$new" --version)" = "tokenfold $version"
 test "$("./$new" tokenfold-proxy --version)" = "tokenfold-proxy $version"
 "./$new" decode prior.folded > upgraded.json
 "./$old" decode prior.folded > rollback.json
+"./$new" compress source.json --format json --representation folded --receipt-file candidate.json > candidate.folded
+"./$old" decode candidate.folded > reverse.json
 python3 -I - <<'PY'
 import json
 from pathlib import Path
@@ -31,9 +33,10 @@ from pathlib import Path
 def ordered(name):
     return json.loads(Path(name).read_bytes(), object_pairs_hook=tuple)
 
-if len(json.loads(Path("prior.folded").read_bytes())["__tf_rows__"]) != 120:
-    raise SystemExit("expected the published CLI to fold 120 rows")
-if not ordered("source.json") == ordered("upgraded.json") == ordered("rollback.json"):
+for name in ("prior.folded", "candidate.folded"):
+    if len(json.loads(Path(name).read_bytes())["__tf_rows__"]) != 120:
+        raise SystemExit(f"expected 120 folded rows in {name}")
+if not ordered("source.json") == ordered("upgraded.json") == ordered("rollback.json") == ordered("reverse.json"):
     raise SystemExit("AppImage upgrade or rollback changed ordered JSON")
 PY
 sha256sum --strict -c checks

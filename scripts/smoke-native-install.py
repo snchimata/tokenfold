@@ -58,6 +58,38 @@ def check_version(path, version, cwd, env):
         raise ValueError(f"incorrect installed {path.name} version")
 
 
+def verify_retrieval(cli, old_cli, root, env, store, original):
+    def check(data):
+        reference = hashlib.sha256(data).hexdigest()
+        for executable in (cli, old_cli):
+            for namespace, expected in (("example", (0, data)), ("foreign", (8, b""))):
+                recovered = subprocess.run([executable, "retrieve", reference, *store, namespace],
+                                           cwd=root, env=env, capture_output=True, timeout=15)
+                if (recovered.returncode, recovered.stdout) != expected:
+                    raise ValueError(f"{executable.parent.name}: retrieval failed for {namespace}")
+
+    check(original)
+    rows = [{"id": i, "detail": "reversible evidence is kept outside this payload " * 12}
+            for i in range(20)]
+    result = subprocess.run([cli, "compress", "--fidelity", "reversible", "--keep-ratio", "0.4",
+                             "--target-tokens", "1500", "--require-target", *store, "example"],
+                            input=json.dumps({"rows": rows}, separators=(",", ":")).encode(),
+                            cwd=root, env=env, capture_output=True, timeout=30, check=True)
+    markers = 0
+    for actual, row in zip(json.loads(result.stdout)["rows"], rows, strict=True):
+        if actual == row:
+            continue
+        data = json.dumps(row, separators=(",", ":")).encode()
+        marker = actual["$tf_ref"]
+        if marker["hash"] != hashlib.sha256(data).hexdigest() or marker["namespace"] != "example":
+            raise ValueError("invalid candidate retrieval marker")
+        check(data)
+        markers += 1
+    if not markers:
+        raise ValueError("candidate did not write any reversible rows")
+    print(f"Verified {markers} candidate rows with both CLIs and namespace isolation")
+
+
 def rehearsal(artifact, target, previous=None):
     os_name, machine = platform.system(), platform.machine().lower()
     native = {
@@ -114,7 +146,6 @@ def rehearsal(artifact, target, previous=None):
             subprocess.run([old_cli, "compress", "--format", "json", "--prune", "--keep-ratio", "0.3",
                             *store, "example"], input=original, cwd=root, env=env,
                            capture_output=True, timeout=30, check=True)
-            reference = hashlib.sha256(original).hexdigest()
             state = Path(env["TOKENFOLD_DATA_DIR"]) / "upgrade-canary"
             state.parent.mkdir(exist_ok=True)
             state.write_bytes(b"private installation rehearsal state\n")
@@ -153,12 +184,7 @@ def rehearsal(artifact, target, previous=None):
                     or any(file_state(path) != original for path, original in prior.items())):
                 raise ValueError("upgrade changed the prior release or private state")
             check_version(old_cli, previous[0][1:], root, env)
-            for executable, namespace in ((cli, "foreign"), (cli, "example"), (old_cli, "example")):
-                recovered = subprocess.run([executable, "retrieve", reference, *store, namespace],
-                                           cwd=root, env=env, capture_output=True, timeout=15)
-                expected = (8, b"") if namespace == "foreign" else (0, original)
-                if (recovered.returncode, recovered.stdout) != expected:
-                    raise ValueError(f"{executable.parent.name}: prior retrieval failed for {namespace}")
+            verify_retrieval(cli, old_cli, root, env, store, original)
             print(f"{target}: verified namespace isolation and exact retrieval after upgrade and rollback")
             print(f"{target}: {previous[0]} CLI and private state preserved on bad checksum, upgrade and reinstall")
     print(f"{target}: installed and executed both {tag} binaries; byte-identical reinstall ({digest})")
