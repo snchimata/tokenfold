@@ -87,8 +87,14 @@ pub(crate) fn fold_json_checked(
 pub(crate) fn fold_columns_checked(
     input: &[u8],
     layout: Columns,
-    mut expired: impl FnMut() -> bool,
+    mut cancel: impl FnMut() -> bool,
 ) -> Result<Option<Vec<u8>>, JsonFoldError> {
+    // A cancelled layout may have already moved cells out of its input.
+    let mut cancelled = false;
+    let mut expired = || {
+        cancelled = cancelled || cancel();
+        cancelled
+    };
     if input.is_empty() {
         return Ok((!expired()).then(Vec::new));
     }
@@ -268,7 +274,7 @@ impl Serialize for UnfoldedRow<'_> {
 pub fn round_trips(before: &[u8], after: &[u8]) -> bool {
     let (Ok(before_v), Ok(after_v)) = (
         serde_json::from_slice::<Value>(before),
-        serde_json::from_slice::<Value>(after),
+        crate::safety::parse_unambiguous_json(after),
     ) else {
         return false;
     };
@@ -301,7 +307,7 @@ pub(crate) fn round_trips_checked(
     if literal && contains_folded_frame_checked(&original, &mut expired) != Some(false) {
         return false;
     }
-    let Ok(Some(candidate)) = parse_json_checked(after, &mut expired) else {
+    let Ok(Some(candidate)) = parse_unambiguous_json_checked(after, &mut expired) else {
         return false;
     };
     if literal {
@@ -927,6 +933,40 @@ mod tests {
                 remaining = remaining.saturating_sub(1);
                 remaining == 0
             }));
+        }
+    }
+
+    #[test]
+    fn fixed_columns_reject_duplicate_keys_in_the_inverse_proof() {
+        let original = br#"[{"a":1},{"a":1}]"#;
+        let candidate = br#"{"__tf_shapes__":{"all_rows_v1":{"a":0,"a":1},"positions":[0]},"__tf_cols__":[],"__tf_rows__":[[],[]]}"#;
+        assert!(unfold_json(candidate).is_err());
+        assert!(!round_trips_checked(original, candidate, true, || false));
+        assert!(!round_trips(original, candidate));
+    }
+
+    #[test]
+    fn fixed_columns_never_retry_partially_consumed_rows_after_a_cancellation_pulse() {
+        let rows: Vec<_> = (0..6)
+            .map(|id| serde_json::json!({"id":id,"region":"north-west hub"}))
+            .collect();
+        let input = serde_json::to_vec(&rows).unwrap();
+        let mut polls = 0;
+        let folded = fold_columns_checked(&input, Columns::Fixed, || {
+            polls += 1;
+            false
+        })
+        .unwrap()
+        .unwrap();
+        assert!(parse(&folded)["__tf_shapes__"]["all_rows_v1"].is_object());
+        for cutoff in 1..=polls {
+            let mut tick = 0;
+            let result = fold_columns_checked(&input, Columns::Fixed, || {
+                tick += 1;
+                tick == cutoff
+            })
+            .unwrap();
+            assert!(result.is_none(), "emitted after cancellation at {cutoff}");
         }
     }
 
