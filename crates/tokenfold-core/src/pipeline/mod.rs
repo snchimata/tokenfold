@@ -1278,11 +1278,13 @@ fn apply_transforms(
     let mut committed_pruning = None;
     // Direct local commands can commit their own evidence. Provider unit callers using the
     // owning request estimator must propose through plan_sdk_pruning instead.
-    let direct_mixed = publish_text_originals
-        && policy.mixed_selection_enabled()
+    let direct_text = publish_text_originals
+        && input.bytes.len() <= crate::sdk::MAX_RESTORE_BYTES
+        && !policy.enable.is_empty()
+        && policy.fidelity == Some(Fidelity::Reversible)
         && !policy.preview
         && policy.encoding == crate::codec::OutputEncoding::Json;
-    let text_plan = if (planned_originals.is_some() || direct_mixed)
+    let text_plan = if (planned_originals.is_some() || direct_text)
         && (policy.text_selection_enabled()
             || policy.record_selection_enabled()
             || policy.search_selection_enabled()
@@ -1340,7 +1342,7 @@ fn apply_transforms(
         } else {
             None
         };
-        if mixed.is_some() || planned_originals.is_none() {
+        if mixed.is_some() {
             mixed
         } else if input.format == InputFormat::CommandOutput && policy.terminal_elision_enabled() {
             transforms::terminal::plan_elision(
@@ -1469,10 +1471,11 @@ fn apply_transforms(
     } else {
         None
     };
-    let text_plan = text_plan.filter(|(plan, count, _)| {
+    let text_plan = text_plan.filter(|(plan, count, strategy)| {
         if planned_originals.is_some() {
             true
-        } else if direct_mixed
+        } else if direct_text
+            && policy.enable.contains(&strategy.id)
             && (!policy.require_target
                 || budget_report(*count, estimator_info.is_exact).status == BudgetStatus::Met)
         {

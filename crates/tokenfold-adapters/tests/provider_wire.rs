@@ -2183,7 +2183,6 @@ fn structured_tool_results_require_retrieval_and_restore_exact_source_rows() {
     }
     table.push_str("priority,south,42\r\n");
     config.push_str("retries = 2\r\n");
-    #[cfg(feature = "html")]
     let html = format!(
         "<!doctype html><html><body><nav>{}</nav><main><p>Visible text</p></main></body></html>",
         "navigation link\r\n".repeat(180)
@@ -2196,7 +2195,6 @@ fn structured_tool_results_require_retrieval_and_restore_exact_source_rows() {
         for (id, original) in [
             ("table_select", &table),
             ("config_compact", &config),
-            #[cfg(feature = "html")]
             ("html_extract", &html),
         ] {
             let body = |text: &str| {

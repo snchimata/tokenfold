@@ -341,7 +341,8 @@ enum Command {
     #[command(subcommand_negates_reqs = true, args_conflicts_with_subcommands = true)]
     Retrieve {
         /// A raw SHA-256 hash, legacy `[tokenfold:retrieve ...]` marker, serialized JSON
-        /// `$tf_ref` marker, a `CompressionReport` path, or `gc` to collect the local store.
+        /// `$tf_ref` marker, a `CompressionReport` path, `-` for a reversible text frame on
+        /// stdin, or `gc` to collect the local store.
         #[arg(required = true)]
         reference: Option<String>,
         /// Namespace to look the hash up under; defaults to the resolved `[retrieval]`
@@ -1446,6 +1447,34 @@ fn cmd_compress(
     )?;
     maintain_ledger(&resolved.effective);
     let bytes = read_input(&input, "input")?;
+    if policy.fidelity == Some(Fidelity::Reversible)
+        && policy.pruning.is_some()
+        && !policy.enable.is_empty()
+        && matches!(
+            resolved.effective.format,
+            None | Some(
+                InputFormat::Auto
+                    | InputFormat::PlainText
+                    | InputFormat::CommandOutput
+                    | InputFormat::GitDiff
+            )
+        )
+    {
+        if resolved.project_retrieval_settings {
+            return Err(TokenFoldError::ConfigError(
+                "reversible selection requires trusted retrieval settings".into(),
+            ));
+        }
+        if resolved
+            .effective
+            .retrieval_max_restore_bytes
+            .is_some_and(|limit| bytes.len() > limit)
+        {
+            return Err(TokenFoldError::ConfigError(
+                "input exceeds the configured restore limit".into(),
+            ));
+        }
+    }
     let output = tokenfold_adapters::observation::compress_local(
         CompressionInput {
             format: resolved.effective.format.unwrap_or(InputFormat::Auto),
@@ -2955,6 +2984,60 @@ fn cmd_retrieve(
                 .or_else(|| resolved.effective.retrieval_store_path.clone()),
         )
     };
+    if reference == "-" {
+        use std::io::Read;
+        use tokenfold_core::retrieval_store::{MarkerKind, RetrievalOutcome, resolve_markers};
+        if query.is_some() || resolved.project_retrieval_settings {
+            return Err(TokenFoldError::ConfigError(
+                "frame retrieval refuses --query and untrusted project retrieval settings".into(),
+            ));
+        }
+        let cfg = &resolved.effective;
+        let namespace = namespace_flag
+            .as_deref()
+            .unwrap_or(&cfg.retrieval_namespace);
+        if !cfg.retrieval_authorized_namespaces.is_empty()
+            && !cfg
+                .retrieval_authorized_namespaces
+                .iter()
+                .any(|n| n == namespace)
+        {
+            return Err(TokenFoldError::ConfigError(
+                "unauthorized frame namespace".into(),
+            ));
+        }
+        let limit = tokenfold_core::sdk::MAX_RESTORE_BYTES;
+        let mut frame = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take(limit as u64 + 1)
+            .read_to_end(&mut frame)?;
+        if frame.len() > limit {
+            return Err(TokenFoldError::InvalidInput(
+                "text frame exceeds restore limit".into(),
+            ));
+        }
+        let store = open_store()?;
+        match resolve_markers(
+            &frame,
+            Some(&store),
+            namespace,
+            &[namespace.to_owned()],
+            Some(cfg.retrieval_max_restore_bytes.unwrap_or(limit).min(limit)),
+        )? {
+            RetrievalOutcome::Found(restored)
+                if restored.kind == Some(MarkerKind::Text) && restored.marker_count > 0 =>
+            {
+                write_payload(output.as_deref(), &restored.bytes)?;
+                return Ok(0);
+            }
+            _ => {
+                eprintln!("tokenfold: cannot restore complete text frame");
+                return Ok(8);
+            }
+        }
+    }
+
     if reference == "gc" {
         if query.is_some() {
             return Err(TokenFoldError::InvalidInput(

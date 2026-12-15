@@ -1149,6 +1149,28 @@ training data, and limitations.
 
 ## Extended tooling
 
+### Reversible HTML, tables, configuration, logs and diffs
+
+Use a private local store to keep omitted bytes. Standard builds include
+HTML extraction, but it runs only when explicitly requested. It keeps text
+from a main or article element without fetching resources or rendering the page.
+
+```sh
+tokenfold compress page.html --format text --enable html_extract \
+  --compressors html_extract --fidelity reversible --keep-ratio 0.3 \
+  --retrieval-store ./private-store --output page.frame
+tokenfold retrieve - --retrieval-store ./private-store < page.frame > restored.html
+```
+
+Use both flags with the same ID: `table_select` for tables, `config_compact`
+for configuration, `log_select` for build logs, or `diff_select` with
+`--format diff` for unified diffs. These are not lossless inline formats.
+Only use `retrieve -` on a `$tf_text_v1` frame; if compression passes the
+source through, keep that output as-is. Recovery requires the same authorized
+namespace and all unexpired originals. A missing reference or restore limit
+violation fails without partial output. The frame and restored text must
+each fit in 8 MiB. A smaller configured restore limit still applies.
+
 ### Local worksheet and document tools
 
 Standard builds include offline document inspection. Pass a provider request on stdin:

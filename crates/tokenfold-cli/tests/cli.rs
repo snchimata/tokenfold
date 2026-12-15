@@ -5985,6 +5985,12 @@ fn golden_cli_reversible_mixed_sections_publish_before_emitting_references() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    let whole = run_stdin(
+        &["retrieve", "-", "--retrieval-store", path],
+        &result.stdout,
+    );
+    assert!(whole.status.success());
+    assert_eq!(whole.stdout, source.as_bytes());
     let frame: serde_json::Value =
         serde_json::from_slice(&result.stdout).expect("mixed text frame");
     let parts = frame["$tf_text_v1"].as_array().expect("mixed references");
@@ -6008,6 +6014,118 @@ fn golden_cli_reversible_mixed_sections_publish_before_emitting_references() {
     assert!(markers >= 2);
     assert_eq!(restored, source.as_bytes());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn explicit_reversible_text_frames_require_complete_authorized_recovery() {
+    let context = " unchanged function initialization and request handling context\r\n".repeat(24);
+    for (id, source, visible) in [
+        (
+            "diff_select",
+            format!(
+                "--- a/x.rs\r\n+++ b/x.rs\r\n@@ -1,49 +1,49 @@\r\n{context}-old\r\n+new\r\n{context}"
+            ),
+            "+new",
+        ),
+        (
+            "log_select",
+            format!(
+                "Compiling dispatch v1.2.3\r\n{}ERROR: staging failed\r\ntest result: FAILED. 1 failed\r\n",
+                "INFO: ordinary queue worker inventory dispatcher update completed\r\n".repeat(80)
+            ),
+            "ERROR: staging failed",
+        ),
+        (
+            "html_extract",
+            format!(
+                "<!doctype html><html><body><nav>{}</nav><main><p>Visible &amp; exact</p></main></body></html>",
+                "navigation link\r\n".repeat(180)
+            ),
+            "Visible &amp; exact",
+        ),
+        (
+            "config_compact",
+            format!(
+                "[queue]\r\nhost = \"localhost\"\r\n{}port = 5800\r\n",
+                "# delivery note\r\n".repeat(180)
+            ),
+            "port = 5800",
+        ),
+        (
+            "table_select",
+            format!(
+                "name,region,total\r\n{}priority,north,42\r\n",
+                (0..180)
+                    .map(|i| format!("customer-{i},south,10\r\n"))
+                    .collect::<String>()
+            ),
+            "name,region,total",
+        ),
+    ] {
+        let root = unique_temp_dir(id);
+        let path = root.to_str().unwrap();
+        let flags = [
+            "compress",
+            "--format",
+            if id == "diff_select" { "diff" } else { "text" },
+            "--enable",
+            id,
+            "--compressors",
+            id,
+            "--fidelity",
+            "reversible",
+            "--keep-ratio",
+            "0.3",
+            "--retrieval-store",
+            path,
+        ];
+        let mut strict = flags.to_vec();
+        strict.extend(["--target-tokens", "1", "--require-target"]);
+        let refused = run_stdin(&strict, source.as_bytes());
+        assert_eq!(
+            refused.status.code(),
+            Some(7),
+            "{id}: {}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(refused.stdout.is_empty() && !root.exists());
+        let result = run_stdin(&flags, source.as_bytes());
+        let frame = &result.stdout;
+        assert!(
+            result.status.success() && frame.len() < source.len(),
+            "{id}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(frame).contains(visible));
+        let restore = ["retrieve", "-", "--retrieval-store", path];
+        let mut denied = restore.to_vec();
+        denied.extend(["--retrieval-namespace", "elsewhere"]);
+        let err = run_stdin(&denied, frame);
+        assert!(!err.status.success() && err.stdout.is_empty());
+        if id == "html_extract" {
+            let config = root.join("limited.toml");
+            std::fs::write(&config, "[retrieval]\nmax_restore_bytes = 256\n").unwrap();
+            let mut limited = restore.to_vec();
+            limited.extend(["--config", config.to_str().unwrap()]);
+            let err = run_stdin(&limited, frame);
+            assert!(!err.status.success() && err.stdout.is_empty());
+            let bad = run_stdin(&restore, br#"{"$tf_text_v1":["no references"]}"#);
+            assert!(!bad.status.success() && bad.stdout.is_empty());
+        }
+        let restored = run_stdin(&restore, frame);
+        assert!(
+            restored.status.success(),
+            "{id}: {}",
+            String::from_utf8_lossy(&restored.stderr)
+        );
+        assert_eq!(restored.stdout, source.as_bytes());
+        std::fs::remove_dir_all(&root).unwrap();
+        let missing = run_stdin(&restore, frame);
+        assert!(!missing.status.success() && missing.stdout.is_empty());
+        if root.exists() {
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
 }
 
 #[test]

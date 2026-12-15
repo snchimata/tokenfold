@@ -33,7 +33,7 @@ proptest = { workspace = true }
 
 [features]
 html = []
-default = ["tiktoken"]
+default = ["tiktoken", "html"]
 tiktoken = ["dep:tiktoken-rs"]
 compact-tokenizers = ["tiktoken"]
 hf-tokenizer = ["dep:tokenizers"]

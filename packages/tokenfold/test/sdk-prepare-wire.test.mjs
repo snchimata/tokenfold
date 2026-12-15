@@ -136,6 +136,25 @@ test('composed native client counts stepped results and closes', async () => {
   assert.deepEqual(JSON.parse(client.statsJson()), totals);
 });
 
+test('public HTML extraction restores omitted markup and line endings', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-html-'));
+  const client = new tf.Tokenfold({ store: true, dataDir });
+  try {
+    const links = Array.from({ length: 180 }, (_, i) => 'navigation link ' + i + '\r\n').join('');
+    const page = '<!doctype html><html><body><nav>' + links + '</nav><main><p>Visible text</p></main></body></html>';
+    const options = { compressors: ['html_extract'], fidelity: 'reversible', policy: { keepRatio: 0.3 } };
+    assert.equal((await client.prepare(page, { ...options, mode: 'observe' })).output, page);
+    const result = await client.prepare(page, options);
+    assert.equal(result.changed, true);
+    assert.match(result.output, /Visible text/);
+    assert.doesNotMatch(result.output, /navigation link/);
+    assert.equal(await client.restore(result.output), page);
+  } finally {
+    client.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test('private reversible prepare publishes restorable markers', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'tokenfold-native-reversible-'));
   try {

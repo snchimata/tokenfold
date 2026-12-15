@@ -1033,6 +1033,18 @@ with Tokenfold(model="test-local-cl100k") as tf:
             env={**os.environ, "TOKENFOLD_CONFIG_DIR": str(config), "TOKENFOLD_SDK_OFF": "0"})
         self.assertEqual(completed.returncode, 0, completed.stderr.decode(errors="replace"))
 
+    def test_html_extraction_restores_omitted_markup_and_line_endings(self):
+        links = "".join(f"navigation link {i:03}\r\n" for i in range(180))
+        page = f"<!doctype html><html><body><nav>{links}</nav><main><p>Visible text</p></main></body></html>"
+        options = {"compressors": ["html_extract"], "fidelity": "reversible", "policy": {"keep_ratio": 0.3}}
+        with TemporaryDirectory() as path, Tokenfold(store=True, data_dir=path) as tf:
+            self.assertEqual(tf.prepare(page, preserve_patterns=["037"], **options).output, page)
+            result = tf.prepare(page, **options)
+            self.assertTrue(result.changed)
+            self.assertIn("Visible text", result.output)
+            self.assertNotIn("navigation link", result.output)
+            self.assertEqual(tf.restore(result.output), page)
+
     def test_preserve_patterns_protect_the_entire_array_before_store_publication(self):
         rows = [{"id": i, "note": "fixture detail, " * 55} for i in range(14)]
         rows[9]["note"] += "\ninline-only-tag"

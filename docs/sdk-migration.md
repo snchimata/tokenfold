@@ -717,8 +717,8 @@ lossless behavior.
   ASCII fixed-width tables with dashed separators. Multiline CSV records,
   duplicate column names and inconsistent widths are not selected. Limits
   are 8,192 data rows, 64 columns, 65,536 cells and 64 KiB per line.
-- `compressors=["html_extract"]` requires a build with the optional Cargo
-  feature `html`. It keeps original text spans from a main or article element,
+- `compressors=["html_extract"]` is available in standard builds. It keeps original
+  text spans from a main or article element,
   interleaved with retrieval references for omitted markup and surrounding
   content. It does not render the page or fetch resources. If the text cannot
   fit or the complete frame does not save tokens, extraction is skipped.
