@@ -90,10 +90,12 @@ fn fold_controls(input: &str, expired: &impl Fn() -> bool) -> Option<String> {
         parts.push(Part::Prefix(index, &input[range.end..to]));
     };
     let mut first = None;
-    if super::terminal::visit_controls(input, expired, |span| {
+    let redraw = input.contains("\r\x1b[2K");
+    if super::terminal::visit_controls(input, redraw, expired, |span| {
         first.get_or_insert(span.start);
         if let Some(previous) = pending.take() {
-            if previous.end == span.start {
+            let gap = &input[previous.end..span.start];
+            if gap.is_empty() || redraw && gap.chars().all(|c| matches!(c, ' ' | '━' | '█')) {
                 pending = Some(previous.start..span.end);
                 return;
             }
@@ -130,6 +132,7 @@ fn only_sgr(control: &str) -> bool {
     let mut end = 0;
     super::terminal::visit_controls(
         control,
+        false,
         || false,
         |span| {
             let code = &control[span.clone()];
@@ -213,6 +216,7 @@ fn unfold_sgr(
     let mut cancelled = false;
     let valid = super::terminal::visit_controls(
         text,
+        false,
         || {
             cancelled = expired();
             cancelled

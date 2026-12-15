@@ -1464,6 +1464,31 @@ fn terminal_cleanup_folds_complete_controls_and_restores_exact_bytes() {
 }
 
 #[test]
+fn terminal_redraw_preserves_each_progress_value_and_rejects_other_erases() {
+    use serde_json::json;
+
+    let bar = "█".repeat(48);
+    let original: String = (0..32)
+        .map(|id| {
+            format!("\x1b[90m{bar}\x1b[0m step {id}\r\x1b[2K\x1b[90m{bar}\x1b[0m done {id}\n")
+        })
+        .collect();
+    let mut call = json!({"input":{"kind":"text","text":original},
+        "options":{"format":"build_log","fidelity":"lossless","compressors":["terminal_cleanup"]}});
+    let reply = prepare_wire(&call);
+    let frame = reply["output"].as_str().unwrap();
+    assert!(frame.len() < original.len());
+    assert!(!frame.contains(['\x1b', '\r']));
+    assert!(frame.contains("step 31") && frame.contains("done 31"));
+    assert_eq!(restore_wire(json!({"text":frame}))["output"], original);
+    for other in ["\r", "\x1b[2K", "\r\x1b[2J", "\r\x1b[K", "\r\x1b[2"] {
+        let invalid = format!("{original}{other}");
+        call["input"]["text"] = json!(invalid);
+        assert_eq!(prepare_wire(&call)["output"], invalid);
+    }
+}
+
+#[test]
 fn reversible_terminal_cleanup_elides_dense_decoration_not_diagnostics() {
     use serde_json::{Value, json};
 

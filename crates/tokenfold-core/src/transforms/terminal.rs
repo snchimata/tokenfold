@@ -36,7 +36,7 @@ pub(crate) fn plan_elision(
                 let mut controls = 0;
                 let mut control_bytes = 0;
                 let mut whitespace = true;
-                visit_controls(line, &expired, |span| {
+                visit_controls(line, false, &expired, |span| {
                     whitespace &= line.as_bytes()[previous..span.start]
                         .trim_ascii()
                         .is_empty();
@@ -72,6 +72,7 @@ pub(crate) fn plan_elision(
 /// Unknown or incomplete controls make the whole input ineligible.
 pub(crate) fn visit_controls(
     text: &str,
+    allow_redraw: bool,
     mut expired: impl FnMut() -> bool,
     mut visit: impl FnMut(Range<usize>),
 ) -> Option<()> {
@@ -90,6 +91,11 @@ pub(crate) fn visit_controls(
                 let end = offset + sequence_len(&bytes[offset..])?;
                 visit(offset..end);
                 offset = end;
+            }
+            // Only the exact frame stores both sides of a progress-bar redraw.
+            b'\r' if allow_redraw && bytes[offset..].starts_with(b"\r\x1b[2K") => {
+                visit(offset..offset + 5);
+                offset += 5;
             }
             b'\r' if bytes.get(offset + 1) == Some(&b'\n') => offset += 2,
             b'\n' | b'\t' => offset += 1,
