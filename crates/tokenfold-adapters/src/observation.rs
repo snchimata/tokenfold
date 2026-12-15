@@ -4159,6 +4159,16 @@ fn splice_unit(
     if !same {
         return Err("selected observation does not match its wire value".into());
     }
+    let framed_policy = || {
+        let mut policy = compression.clone();
+        let proof = if lossless_mixed(compression) {
+            "framed_json_roundtrip"
+        } else {
+            policy.representation = Some(Representation::Json);
+            "framed_json_whitespace_only"
+        };
+        (policy, proof)
+    };
     if item.role == "tool"
         && item.tool == Some("exec_command")
         && item.format == InputFormat::Json
@@ -4171,13 +4181,14 @@ fn splice_unit(
             candidate.extend_from_slice(wire);
             return Ok(UnitEdit::Inline(reason));
         }
-        let mut policy = compression.clone();
-        policy.representation = Some(Representation::Json);
+        let (policy, proof) = framed_policy();
         if let Some(text) = compress_result(body, InputFormat::Json, &policy, start, estimator)?
-            && tokenfold_core::safety::json_matches_minified_checked(
-                body.as_bytes(),
-                text.as_bytes(),
-                &expired,
+            && proves_text_replacement(
+                body,
+                &text,
+                InputFormat::Json,
+                policy.representation,
+                Some(&expired),
             )
         {
             let offset = body.as_ptr() as usize - item.content.as_ptr() as usize;
@@ -4185,7 +4196,7 @@ fn splice_unit(
                 wire::splice_string(item.wire, &[(offset..offset + body.len(), text)], &expired)
                     .ok_or("could not prove command output wire span")?;
             candidate.extend_from_slice(&replacement);
-            return Ok(UnitEdit::Lossless("framed_json_whitespace_only"));
+            return Ok(UnitEdit::Lossless(proof));
         }
         if expired() {
             return Err("deadline".into());
@@ -4197,13 +4208,7 @@ fn splice_unit(
         && let Some(body) = provider::codex_mcp_body(item.content)
     {
         // Change only the inner text, not the frame or retrieval state.
-        let mut policy = compression.clone();
-        let proof = if lossless_mixed(compression) {
-            "framed_json_roundtrip"
-        } else {
-            policy.representation = Some(Representation::Json);
-            "framed_json_whitespace_only"
-        };
+        let (policy, proof) = framed_policy();
         let Some(replacement) = provider::compress_codex_mcp(
             item.wire,
             item.content,
@@ -5438,6 +5443,50 @@ mod tests {
         expected["input"][1]["output"] = json!(format!("{header}{compact}\r\n"));
         assert_eq!(run(&request), expected.to_string().as_bytes());
         assert_eq!(run(&expected), expected.to_string().as_bytes());
+        let mut mixed = CompressionPolicy::builder()
+            .representation(Representation::Folded)
+            .build()
+            .unwrap();
+        mixed.enable.push("mixed_sections".into());
+        mixed.fidelity = Some(Fidelity::Lossless);
+        let rows = serde_json::from_str::<Value>(&compact).unwrap()["items"].to_string();
+        let mut framed = request.clone();
+        let mut check = |header: &str, body: &str| {
+            framed["input"][1]["output"] = json!(format!("{header}{body}\r\n"));
+            compress_observations(
+                AdapterFormat::OpenAiResponses,
+                framed.to_string().as_bytes(),
+                &enabled(),
+                &mixed,
+            )
+            .unwrap()
+            .bytes
+        };
+        let bytes = check(header, &rows);
+        let output: Value = serde_json::from_slice(&bytes).unwrap();
+        let folded = output["input"][1]["output"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(header)
+            .unwrap()
+            .strip_suffix("\r\n")
+            .unwrap();
+        assert!(folded.len() < rows.len());
+        assert_eq!(
+            tokenfold_core::decode(folded.as_bytes(), DecodeFormat::Json).unwrap(),
+            rows.as_bytes()
+        );
+        assert_eq!(check(header, folded), bytes);
+        for status in [
+            "Process exited with code 1",
+            "Process running with session ID 123",
+        ] {
+            let invalid = header.replace("Process exited with code 0", status);
+            let bytes = check(&invalid, &rows);
+            let output: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(output["input"][1]["output"], format!("{invalid}{rows}\r\n"));
+        }
+
         let mut resumed = request.clone();
         let mut compact_history = expected.clone();
         for turn in [&mut resumed, &mut compact_history] {

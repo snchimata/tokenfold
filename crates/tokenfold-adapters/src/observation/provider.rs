@@ -378,6 +378,13 @@ fn response_item_units<'a>(
             let command_json = exec
                 && part.is_none()
                 && codex_exec_body(content).is_some_and(|body| is_eligible(body, policy, expired));
+            // Do not let the mixed-text fallback rewrite failed or running command frames.
+            if tool == Some("exec_command")
+                && (content.starts_with("Chunk ID: ") || content.starts_with("Wall time: "))
+                && (!exec || codex_exec_body(content).is_none())
+            {
+                return None;
+            }
             let format = if framed || command_json {
                 InputFormat::Json
             } else {

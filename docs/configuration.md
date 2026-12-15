@@ -1962,9 +1962,12 @@ matches an MCP function call visible in the request. Only the JSON inside
 its text blocks changes. By default this removes only JSON whitespace.
 With the explicit lossless recipe
 `--representation folded --compressors mixed_sections,log_field_fold,json_minify,json_field_fold`,
-eligible rows can also be folded if decoding restores the ordered minified JSON.
+eligible rows in either successful command output or MCP text can also be
+folded if decoding restores the ordered minified JSON.
 Timing, framing, non-text blocks and other fields stay intact. No retrieval
-references are published inside these frames.
+references are published inside these frames. For recovery, pass just the
+JSON command body or the unescaped MCP text value to `tokenfold decode --from json -`.
+Decoding the entire Responses request does not expand these inner folds.
 
 By default, Responses WebSocket upgrades receive a local `426` after admission
 so compatible clients retry over HTTP/SSE. For a trusted non-browser client,
