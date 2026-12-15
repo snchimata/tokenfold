@@ -257,6 +257,36 @@ impl Eligible<'_> {
     }
 }
 
+// Only bare section names followed by an assignment distinguish these
+// bracket-led tool results from incomplete or concatenated JSON arrays.
+fn sectioned_config(sample: &str) -> bool {
+    let mut lines = sample.trim_start().lines();
+    let Some(section) = lines
+        .next()
+        .and_then(|line| line.trim_end().strip_prefix('[')?.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let bare = |name: &str| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+    };
+    bare(section)
+        && !matches!(section, "true" | "false" | "null")
+        && lines
+            .next()
+            .and_then(|line| line.split_once('='))
+            .is_some_and(|(key, _)| bare(key.trim()))
+}
+
+fn lossless_mixed(policy: &CompressionPolicy) -> bool {
+    policy.mixed_sections_enabled()
+        && policy.representation == Some(Representation::Folded)
+        && policy.fidelity == Some(Fidelity::Lossless)
+}
+
 fn pack_protects(policy: &CompressionPolicy, tool: Option<&str>, kind: &str) -> bool {
     policy.protection_rules.iter().any(|rule| {
         (rule.kind == "*" || rule.kind == kind)
@@ -2294,13 +2324,14 @@ fn observe_since(
         compression.role_policy.compress_system || compression.role_policy.compress_user_messages;
     let frozen = compression.role_policy.frozen_prefix_messages;
     let guard_numbers = sdk.as_ref().is_some_and(|sdk| sdk.guard_numbers);
-    let allow_mixed = compression.mixed_sections_enabled()
-        && (sdk.is_some()
-            || (matches!(
-                format,
-                AdapterFormat::OpenAiResponses | AdapterFormat::AnthropicMessages
-            ) && compression.representation == Some(Representation::Folded)
-                && compression.fidelity == Some(Fidelity::Lossless)));
+    let allow_mixed = if sdk.is_some() {
+        compression.mixed_sections_enabled()
+    } else {
+        matches!(
+            format,
+            AdapterFormat::OpenAiResponses | AdapterFormat::AnthropicMessages
+        ) && lossless_mixed(compression)
+    };
     let allow_tool_prose = allow_mixed || sdk.as_ref().is_some_and(|sdk| sdk.prose.is_some());
     let allow_tool_logs = allow_mixed
         || sdk.is_some() && compression.terminal_cleanup_enabled()
@@ -3643,12 +3674,13 @@ fn tool_result_format(
         | ContentKind::Config
         | ContentKind::Table
         | ContentKind::Diff
-            if allow_mixed
-                && allow_tool_prose
-                && compression.representation == Some(Representation::Folded)
-                && compression.fidelity == Some(Fidelity::Lossless)
+            if allow_tool_prose
+                && lossless_mixed(compression)
                 && bytes.contains(&b'\n')
-                && !matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'[')) =>
+                && (!matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'['))
+                    || (kind == ContentKind::Config
+                        && !router::plausible_json_container(sample)
+                        && sectioned_config(&content[..sample.len()]))) =>
         {
             Some(InputFormat::PlainText)
         }
@@ -4172,7 +4204,12 @@ fn splice_unit(
         candidate.extend_from_slice(&replacement);
         return Ok(UnitEdit::Lossless("framed_json_whitespace_only"));
     }
-    let allow_inline = sdk.is_some();
+    // A later incompressible text result must not undo earlier verified folds.
+    let allow_inline = sdk.is_some()
+        || (matches!(
+            item.format,
+            InputFormat::PlainText | InputFormat::CommandOutput
+        ) && lossless_mixed(compression));
     let mut omission_blocked = None;
     let sdk_tool = sdk
         .as_ref()
@@ -4610,6 +4647,25 @@ mod tests {
             "no borrowed span may escape a cancelled walk"
         );
         assert!(polls.get() >= 12);
+    }
+
+    #[test]
+    fn section_headers_must_not_admit_json_arrays_as_config() {
+        assert!(sectioned_config("[routes.north]\r\nregion = \"west\""));
+        for header in [
+            "[1]",
+            "[true]",
+            "[false]",
+            "[null]",
+            "[\"routes\"]",
+            "[[routes]]",
+            "[{",
+            "[routes",
+            "[routes,",
+        ] {
+            assert!(!sectioned_config(&format!("{header}\nregion=west")));
+        }
+        assert!(!sectioned_config("[routes]\nregion: west"));
     }
 
     #[test]

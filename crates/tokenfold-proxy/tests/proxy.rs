@@ -7237,13 +7237,16 @@ fn mixed_tool_recipe_factors_repeated_lines_without_changing_the_envelope() {
     let samples = [
         "def route_N(station):\n    return station.distance + N\n",
         "N,northern,west,open\n",
+        "[routes.rN]\nregion = \"west\"\nnumber = N\n",
+        "[routeN]\nregion=west\nnumber=N\n",
         "route_N:\n  platform: N\n  region: west\n",
         "<p class=\"route\">Platform N</p>\n",
         "diff --git a/rN b/rN\n--- a/rN\n+++ b/rN\n@@ -1 +1 @@\n-old N\n+new N\n",
         "src/network/services/route_N.py:N:    return check_route(route_N)\n",
     ];
     for args in [&[][..], &flags[..]] {
-        let (upstream, received) = spawn_echo_upstream_for(samples.len() * 2);
+        let (upstream, received) =
+            spawn_echo_upstream_for(samples.len() * if args.is_empty() { 2 } else { 4 });
         let proxy = ProxyProcess::start_with_env(
             &format!("http://{upstream}"),
             args,
@@ -7292,6 +7295,26 @@ fn mixed_tool_recipe_factors_repeated_lines_without_changing_the_envelope() {
                     .unwrap()
                     .into();
                 assert_eq!(serde_json::to_vec(&restored).unwrap(), wire);
+
+                // Appending a short, incompressible result must not undo earlier folds.
+                let prefix = sent.strip_suffix(b"]}").unwrap().to_vec();
+                drop(sent);
+                let suffix = if route == "/v1/messages" {
+                    br#",{"role":"assistant","content":[{"type":"tool_use","id":"c2","name":"Bash","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c2","content":"def distance(a, b):\n    return abs(b - a)\n"}]}]}"#.as_slice()
+                } else {
+                    br#",{"type":"function_call","call_id":"c2","name":"shell_command","arguments":"{}"},{"type":"function_call_output","call_id":"c2","output":"def distance(a, b):\n    return abs(b - a)\n"}]}"#.as_slice()
+                };
+                let next = [wire.strip_suffix(b"]}").unwrap(), suffix].concat();
+                let response = ureq::post(proxy.url(route))
+                    .header("Content-Type", "application/json")
+                    .send(next.as_slice())
+                    .unwrap();
+                assert_eq!(body_text(response), r#"{"echo":true}"#);
+                assert_eq!(
+                    received.lock().unwrap().as_slice(),
+                    [prefix.as_slice(), suffix].concat(),
+                    "{route}"
+                );
             }
         }
     }
