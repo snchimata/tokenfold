@@ -287,7 +287,9 @@ The current local executor is deliberately narrow:
   For isolated JSON minification, the runner and claim importer independently
   verify the output digest against the original with only whitespace outside
   strings removed. Key order, number spelling and escapes must match exactly.
-  The runner checks that a changed payload identifies only that compressor
+  Log folding must introduce a native log frame whose templates and captures
+  reproduce every source byte. The runner and offline claim
+  importer check that a changed payload identifies only that compressor
   as applied in a lossless receipt. A no-op stays a no-op; redaction is never
   attributed to the compressor. This does not enable an experimental transform,
   attempt the legacy dictionary path, or replace held-out task evidence.

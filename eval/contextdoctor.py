@@ -6,6 +6,7 @@ import argparse
 from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation, localcontext, ROUND_HALF_EVEN
 import hashlib
+import io
 import json
 from pathlib import Path, PureWindowsPath
 import random
@@ -137,6 +138,101 @@ def minified_hash(source):
     return hash_bytes(compact)
 
 
+def validate_tokenfold_argv(argv):
+    require(len(argv) >= 3 and argv[1:3] == ["compress", "-"], "only stdin tokenfold compress is supported")
+    pairs = {"--format", "--target-tokens", "--preset", "--encoding", "--compressors", "--representation"}
+    options = {}
+    for index in range(3, len(argv), 2):
+        name = argv[index]
+        require(name in pairs and name not in options and index + 1 < len(argv) and not argv[index + 1].startswith("-"),
+                "unsupported Tokenfold flag/recovery scope")
+        options[name] = argv[index + 1]
+    compressor = options.get("--compressors")
+    representation = options.get("--representation")
+    if compressor is None:
+        require(representation is None, "representation requires an isolated compressor")
+        return None
+    # The legacy dictionary codec is covered by core goldens, not selectable on this 0.7 path.
+    require(compressor in ("json_minify", "json_field_fold", "log_field_fold"),
+            "qualification requires one supported lossless compressor")
+    formats = ("text", "command", "command_output") if compressor == "log_field_fold" else ("json",)
+    require(options.get("--format") in formats, "isolated compressor requires its explicit generic JSON or log format")
+    require(representation == "folded" if compressor == "json_field_fold" else representation in (None, "json"),
+            "representation does not match the isolated compressor")
+    require(options.get("--encoding", "json") == "json", "isolated compressor qualification excludes alternate encodings")
+    return compressor
+
+
+def has_column_frame(raw):
+    """Check treatment exposure; native Rust still owns validation and the inverse."""
+    try:
+        pending = [json.loads(raw, object_pairs_hook=_pairs, parse_constant=_not_integer)]
+    except (ValueError, RecursionError) as exc:
+        raise ContractError("unverifiable column frame JSON") from exc
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            cols, rows = value.get("__tf_cols__"), value.get("__tf_rows__")
+            if (isinstance(cols, list) and cols and all(isinstance(c, str) for c in cols)
+                    and isinstance(rows, list) and rows and all(isinstance(r, list) for r in rows)):
+                return True
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    return False
+
+
+def verify_log_fold(source, payload):
+    # Compare each part in place: an untrusted dictionary can expand far beyond the artifact cap.
+    lines = io.BytesIO(payload)
+    marker = b"__tf_logfold1__\n"
+    require(lines.readline() == marker and not source.startswith(marker) and not payload.endswith(b"\n"),
+            "isolated log folding did not expose a new log frame")
+    templates = parse_json(lines.readline())
+    require(isinstance(templates, list) and templates and all(isinstance(t, str) for t in templates),
+            "invalid log templates")
+    try:
+        parts = [t.encode("utf-8").split(b"\0") for t in templates]
+        payload.decode("utf-8")
+    except UnicodeError as exc:
+        raise ContractError("invalid log encoding") from exc
+    offset = 0
+    for line in lines:
+        row = line.removesuffix(b"\n").split(b" ")
+        require(row[0].isdigit() and len(row[0]) <= 10 and int(row[0]) < len(parts), "invalid log row")
+        template = parts[int(row[0])]
+        require(len(row) == len(template), "invalid log captures")
+        for index, literal in enumerate(template):
+            if index:
+                require(source.startswith(row[index], offset), "changed log capture")
+                offset += len(row[index])
+            require(source.startswith(literal, offset), "changed log template")
+            offset += len(literal)
+    require(offset == len(source), "incomplete log frame")
+
+
+def check_isolated_transform(compressor, receipt, source, payload):
+    steps = receipt.get("transforms")
+    require(receipt["schema_version"].startswith("2.") and receipt.get("fidelity") == "lossless" and isinstance(steps, list)
+            and all(isinstance(step, dict) and isinstance(step.get("id"), str) and isinstance(step.get("status"), str)
+                    for step in steps), "missing isolated lossless transform evidence")
+    require(receipt.get("encoding") is None and receipt.get("output_encoding") in (None, "json", "native"),
+            "unexpected encoding in isolated compressor receipt")
+    applied = {step["id"] for step in steps if step["status"] == "applied"}
+    changed = payload != source
+    require(len(payload) <= len(source) and (receipt["status"] == "compressed") == changed
+            and applied == ({compressor} if changed else set()),
+            "Tokenfold reply does not match the isolated compressor treatment")
+    if changed and compressor == "json_minify":
+        require(minified_hash(source) == hash_bytes(payload),
+                "isolated minification changed more than JSON whitespace")
+    if changed and compressor == "json_field_fold":
+        require(has_column_frame(payload) and not has_column_frame(source),
+                "isolated column folding did not expose a new column frame")
+    if changed and compressor == "log_field_fold":
+        verify_log_fold(source, payload)
+
+
 def verified_native_treatment(treatment, read, argv):
     if (not treatment["receipt_hash"] or not treatment["input_hash"] or not treatment["output_hash"]
             or treatment["input_hash"] == treatment["output_hash"]):
@@ -144,9 +240,12 @@ def verified_native_treatment(treatment, read, argv):
     raw = read(treatment["receipt_hash"])
     try:
         receipt = tokenfold_receipt(raw)
-        if "--compressors=json_minify" in argv or ("--compressors", "json_minify") in zip(argv, argv[1:]):
-            if minified_hash(read(treatment["input_hash"])) != treatment["output_hash"]:
-                return False
+        if any(arg == "--compressors" or arg.startswith("--compressors=") for arg in argv):
+            normalized = [part for arg in argv for part in
+                          (arg.split("=", 1) if arg.startswith("--compressors=") else [arg])]
+            compressor = validate_tokenfold_argv(normalized)
+            check_isolated_transform(compressor, receipt, read(treatment["input_hash"]),
+                                     read(treatment["output_hash"]))
     except ContractError:
         return False
     return (receipt["status"] == "compressed" and receipt.get("fidelity") == "lossless"

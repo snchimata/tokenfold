@@ -338,6 +338,32 @@ class Execution(unittest.TestCase):
             result = runner.tokenfold_transform(c, argv, original, 1, 8192)
         self.assertEqual(result["disposition"], "applied")
 
+    def test_import_rechecks_isolated_fold_exposure_and_applied_step(self):
+        root = Path(__file__).resolve().parent.parent / "tests/golden"
+        for name, stem, ext, options in (
+            ("log_field_fold", "dispatch", "txt", ["--format", "command"]),
+            ("json_field_fold", "dispatch_rows", "json", ["--format", "json", "--representation", "folded"]),
+        ):
+            source, folded = [(root / name / f"{stem}.{kind}.{ext}").read_bytes() for kind in ("in", "out")]
+            for output, step, expected in ((folded, name, True), (b"{}", name, False),
+                                           (folded, "secret_redaction", False)):
+                receipt = encode({"schema_version": "2.2", "fidelity": "lossless", "status": "compressed",
+                                  "transforms": [{"id": step, "status": "applied"}]})
+                artifacts = {digest(data): data for data in (receipt, source, output)}
+                treatment = dict(input_hash=digest(source), output_hash=digest(output), receipt_hash=digest(receipt))
+                for flags in (["--compressors", name], ["--compressors=" + name]):
+                    argv = ["tokenfold", "compress", "-", *options, *flags]
+                    with self.subTest(name=name, step=step, expected=expected, flags=flags):
+                        self.assertEqual(cd.verified_native_treatment(treatment, artifacts.__getitem__, argv), expected)
+
+    def test_log_proof_rejects_wrong_rows_captures_and_partial_output(self):
+        header = b'__tf_logfold1__\n["job=\\u0000\\n"]\n'
+        source = b"job=17\njob=23\n"
+        cd.verify_log_fold(source, header + b"0 17\n0 23")
+        for rows in (b"0 17", b"0 17\n0 24", b"1 17", b"0", b"0 17\n0 23\n", b"0 17\n0 23 24"):
+            with self.subTest(rows=rows), self.assertRaises(cd.ContractError):
+                cd.verify_log_fold(source, header + rows)
+
     def test_isolated_minify_preserves_json_lexemes_and_string_whitespace(self):
         c = runner.Container({"docker_path": "unused", "image": H}, {})
         argv = ["/bin/tokenfold", "compress", "-", "--format", "json", "--compressors", "json_minify"]
@@ -353,7 +379,7 @@ class Execution(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, "minification"):
                         runner.tokenfold_transform(c, argv, source, 1, 8192)
-                artifacts = {digest(receipt): receipt, digest(source): source}
+                artifacts = {digest(receipt): receipt, digest(source): source, digest(output): output}
                 treatment = dict(input_hash=digest(source), output_hash=digest(output), receipt_hash=digest(receipt))
                 self.assertEqual(cd.verified_native_treatment(treatment, artifacts.__getitem__, argv), output == correct)
 
