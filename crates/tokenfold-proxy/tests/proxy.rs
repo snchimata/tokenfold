@@ -3406,6 +3406,8 @@ fn http10_content_length_does_not_allow_reuse_before_fin() {
             // Delay FIN so a stale pool entry cannot be detected by a socket probe.
             connections.push(stream);
         }
+        // Keep both sockets open until the client has consumed both responses.
+        connections
     });
     let client: ureq::Agent = ureq::Agent::config_builder()
         .proxy(None)
