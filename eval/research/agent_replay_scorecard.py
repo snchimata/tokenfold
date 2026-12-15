@@ -281,13 +281,13 @@ def make_report(implementation, revision, sha256, rows, setup):
             "artifact_sha256": sha256, "setup": setup, "rows": rows}
 
 
-def holdout_outputs(case, body):
+def managed_outputs(case, body):
     """Only tool JSON whitespace may change on these managed default fixtures."""
     yield body
-    if case not in ("claude-structured", "codex-structured"):
+    if case not in ("claude", "codex", "claude-structured", "codex-structured"):
         return
     request = json.loads(body)
-    if case == "claude-structured":
+    if case in ("claude", "claude-structured"):
         blocks = [block["content"][0] for message in request["messages"]
                   for block in message["content"] if block["type"] == "tool_result"]
         field = "text"
@@ -298,9 +298,20 @@ def holdout_outputs(case, body):
     if len(blocks) > 2:
         raise ValueError("unexpected holdout tool count")
     originals = [block[field] for block in blocks]
+    compact = []
+    for text in originals:
+        if case == "codex":
+            # Recorded Codex wraps the tool JSON inside a timed MCP text result.
+            prefix, payload = text.split("Output:\n", 1)
+            wrapper = json.loads(payload)
+            item, = wrapper
+            item["text"] = wire_json(json.loads(item["text"])).decode()
+            compact.append(prefix + "Output:\n" + wire_json(wrapper).decode())
+        else:
+            compact.append(wire_json(json.loads(text)).decode())
     for mask in range(1, 1 << len(blocks)):
         for index, (block, text) in enumerate(zip(blocks, originals)):
-            block[field] = wire_json(json.loads(text)).decode() if mask & (1 << index) else text
+            block[field] = compact[index] if mask & (1 << index) else text
         yield wire_json(request)
 
 
@@ -345,10 +356,12 @@ def validate_report(report, cases):
             or (size is not None and (type(size) is not int or not 1 <= size <= MAX_BODY or not pinned(sha, 64)
                                       or type(row["static_prefix_equal"]) is not bool))):
             raise ValueError("invalid capture measurement")
-        if (size is not None and report["setup"] == "managed_tokenfold" and row["case"] in HOLDOUT_CASES
+        if (size is not None and report["setup"] == "managed_tokenfold"
+            and (row["case"] in CASES or row["case"] in HOLDOUT_CASES)
             and not any(len(wire) == size and digest(wire) == sha
-                        for wire in holdout_outputs(row["case"], body))):
-            raise ValueError("managed holdout changed protected bytes or tool values")
+                        for wire in managed_outputs(row["case"], body))):
+            suite = "recorded" if row["case"] in CASES else "holdout"
+            raise ValueError(f"managed {suite} changed protected bytes or tool values")
         if counted:
             a, b = row["input_tokens"], row["forwarded_tokens"]
             if (type(a) is not int or not 1 <= a <= row["input_bytes"]

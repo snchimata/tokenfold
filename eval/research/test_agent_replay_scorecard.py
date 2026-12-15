@@ -47,11 +47,11 @@ class ReplayScorecard(unittest.TestCase):
                 self.assertTrue(static)
                 self.assertIsNot(prior, False)
 
-    def test_managed_holdout_checks_every_forwarded_byte_not_just_prefixes(self):
-        for case in replay.load_cases("holdout"):
+    def test_managed_replay_checks_every_forwarded_byte_not_just_prefixes(self):
+        for case in replay.load_cases("holdout") + replay.load_cases():
             body = case["turns"][-1]
-            variants = list(replay.holdout_outputs(case["id"], body))
-            self.assertEqual(len(set(variants)), 4 if case["id"].endswith("-structured") else 1)
+            variants = list(replay.managed_outputs(case["id"], body))
+            self.assertEqual(len(set(variants)), 1 if case["id"] in ("claude-logs", "codex-search") else 4)
             row = {"case": case["id"], "route": case["route"], "turn": 1,
                    "input_sha256": replay.digest(body), "input_bytes": len(body),
                    "response_ok": True, "static_prefix_equal": True,
@@ -62,12 +62,13 @@ class ReplayScorecard(unittest.TestCase):
                 row.update(forwarded_sha256=replay.digest(wire), forwarded_bytes=len(wire))
                 replay.validate_report(report, cases)
             # A same-size mutation in the latest output is invisible to both prefix guards.
-            marker = {"claude-structured": b"needs-review", "codex-structured": b"retry",
+            marker = {"claude": b"bravo", "codex": b"bravo",
+                      "claude-structured": b"needs-review", "codex-structured": b"retry",
                       "claude-logs": b"linker", "codex-search": b"lookup_fixture_boundary"}[case["id"]]
             pos = wire.rindex(marker)
             changed = wire[:pos] + b"X" + wire[pos + 1:]
             row["forwarded_sha256"] = replay.digest(changed)
-            with self.assertRaisesRegex(ValueError, "managed holdout"):
+            with self.assertRaisesRegex(ValueError, "managed (holdout|recorded)"):
                 replay.validate_report(report, cases)
             report["setup"] = "isolated_external"
             report["implementation"] = "headroom"
