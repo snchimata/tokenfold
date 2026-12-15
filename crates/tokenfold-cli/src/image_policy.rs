@@ -1,4 +1,5 @@
 //! Explicit image preparation only touches direct image parts in the final user turn.
+#[cfg(feature = "image-resize")]
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 
@@ -7,7 +8,7 @@ const INVALID: &str = "unsupported or ambiguous image request";
 pub(super) fn prepare(
     request: &mut Value,
     provider: &str,
-    max_edge: u32,
+    _max_edge: u32,
 ) -> Result<usize, &'static str> {
     let (key, content) = match provider {
         "openai" if request.get("input").is_some() => ("input", "content"),
@@ -89,6 +90,7 @@ pub(super) fn prepare(
                     _ => edits.push((image, "detail", "low".to_owned())),
                 }
             }
+            #[cfg(feature = "image-resize")]
             "anthropic" if part["type"] == "image" => {
                 if !only(part, &["type", "source"])
                     || part["source"]["type"] != "base64"
@@ -97,10 +99,11 @@ pub(super) fn prepare(
                     return Err(INVALID);
                 }
                 count_candidate()?;
-                if let Some(data) = resize(&part["source"], "media_type", max_edge)? {
+                if let Some(data) = resize(&part["source"], "media_type", _max_edge)? {
                     edits.push((&mut part["source"], "data", data));
                 }
             }
+            #[cfg(feature = "image-resize")]
             "gemini" => {
                 let (inline, mime) = if part.get("inlineData").is_some() {
                     ("inlineData", "mimeType")
@@ -120,7 +123,7 @@ pub(super) fn prepare(
                     continue;
                 }
                 count_candidate()?;
-                if let Some(data) = resize(&part[inline], mime, max_edge)? {
+                if let Some(data) = resize(&part[inline], mime, _max_edge)? {
                     edits.push((&mut part[inline], "data", data));
                 }
             }
@@ -144,6 +147,7 @@ fn present(value: &Value) -> bool {
     value.as_str().is_some_and(|value| !value.trim().is_empty())
 }
 
+#[cfg(feature = "image-resize")]
 fn resize(blob: &Value, mime: &str, max_edge: u32) -> Result<Option<String>, &'static str> {
     let mime = blob[mime].as_str().ok_or(INVALID)?;
     let data = blob["data"].as_str().ok_or(INVALID)?;
@@ -197,6 +201,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "image-resize")]
     #[test]
     fn opaque_non_user_tool_and_signed_parts_are_not_decoded() {
         let blob = json!({"inlineData":{"mimeType":"image/png","data":"!"}});
@@ -215,6 +220,7 @@ mod tests {
         assert!(prepare(&mut request, "gemini", 32).is_err());
     }
 
+    #[cfg(feature = "image-resize")]
     #[test]
     fn inline_images_resize_without_touching_documents() {
         // Solid 128x128 RGB PNG.

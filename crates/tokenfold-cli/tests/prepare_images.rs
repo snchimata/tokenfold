@@ -1,5 +1,3 @@
-#![cfg(feature = "image-resize")]
-
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
@@ -46,6 +44,18 @@ fn image_policy_needs_explicit_consent_and_a_recoverable_original() {
         }
         child.wait_with_output().unwrap()
     };
+
+    #[cfg(not(feature = "image-resize"))]
+    for provider in ["anthropic", "gemini"] {
+        let output = command()
+            .args(["prepare-images", "--provider", provider])
+            .args(BOTH)
+            .output()
+            .unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("image-resize"));
+        assert!(!store.exists());
+    }
 
     let secret = "sk-TESTONLY0123456789abcdefghijkl";
     for (flags, input) in [

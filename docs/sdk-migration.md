@@ -575,10 +575,12 @@ messages do not start a new turn. Independently, a clear leading analysis reques
 such as “Please analyze …” or “Audit …” in the latest user text prevents omissions
 across the request. This is a narrow intent check, not a general classifier.
 
-Recognized audio and document parts stay inline. Their entries appear in
+Recognized audio, image, video and document parts stay inline. Their entries appear in
 `receipt.passthrough` with their JSON pointer and an unavailable token count.
-This includes Chat files, Responses input files, Messages documents and Gemini
-application or text blobs. Tokenfold cannot infer provider tokens from a file ID,
+This includes Chat files and image URLs, Responses input files, images and
+computer screenshots, Messages documents and images, and Gemini blobs
+(including function response attachments). A Gemini URI with no recognized
+MIME family is reported as a file, without guessing its type. Tokenfold cannot infer provider tokens from a file ID,
 URL or Base64 text, so native estimates cannot certify a hard budget for these
 requests. The offline `tokenfold inspect-documents` page estimate is not a hard count.
 Python wrappers pass audio shape information to the planner without serializing

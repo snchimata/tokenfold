@@ -48,25 +48,21 @@ fn passthrough_in(body: &Value, format: InputFormat, key: &str) -> Vec<Passthrou
         // Gemini REST supports both inline data and file references. Do not read either.
         for (index, turn) in array(&body[key]).iter().enumerate() {
             for (part_index, part) in array(&turn["parts"]).iter().enumerate() {
-                let kind = ["inlineData", "fileData", "inline_data", "file_data"]
-                    .iter()
-                    .find_map(|key| {
-                        let data = &part[*key];
-                        ["mimeType", "mime_type"].iter().find_map(|key| {
-                            let (family, _) = data[*key].as_str()?.trim_start().split_once('/')?;
-                            if family.eq_ignore_ascii_case("audio") {
-                                Some("audio")
-                            } else if family.eq_ignore_ascii_case("application")
-                                || family.eq_ignore_ascii_case("text")
-                            {
-                                Some("document")
-                            } else {
-                                None
-                            }
-                        })
-                    });
-                if let Some(kind) = kind {
+                if let Some(kind) = gemini_kind(part) {
                     record(kind, format!("/contents/{index}/parts/{part_index}"));
+                }
+                // Only attached parts are media; the function's response is arbitrary JSON.
+                for field in ["functionResponse", "function_response"] {
+                    for (nested, child) in array(&part[field]["parts"]).iter().enumerate() {
+                        if let Some(kind) = gemini_kind(child) {
+                            record(
+                                kind,
+                                format!(
+                                    "/contents/{index}/parts/{part_index}/{field}/parts/{nested}"
+                                ),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -79,6 +75,12 @@ fn passthrough_in(body: &Value, format: InputFormat, key: &str) -> Vec<Passthrou
             && item["audio"].is_object()
         {
             record("audio", format!("/messages/{index}/audio"));
+        }
+        if key == "input" && item["type"] == "computer_call_output" {
+            if item["output"]["type"] == "computer_screenshot" {
+                record("image", format!("/input/{index}/output"));
+            }
+            continue;
         }
         let field = if key == "input"
             && matches!(
@@ -111,9 +113,37 @@ fn array(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
+fn gemini_kind(part: &Value) -> Option<&'static str> {
+    let data = ["inlineData", "fileData", "inline_data", "file_data"]
+        .iter()
+        .find_map(|key| part.get(*key))?;
+    let family = ["mimeType", "mime_type"]
+        .iter()
+        .find_map(|key| {
+            let (family, _) = data[*key].as_str()?.trim_start().split_once('/')?;
+            Some(family)
+        })
+        .unwrap_or_default();
+    Some(if family.eq_ignore_ascii_case("audio") {
+        "audio"
+    } else if family.eq_ignore_ascii_case("image") {
+        "image"
+    } else if family.eq_ignore_ascii_case("video") {
+        "video"
+    } else if family.eq_ignore_ascii_case("application") || family.eq_ignore_ascii_case("text") {
+        "document"
+    } else {
+        // A file URI alone does not identify its media type or its token cost.
+        "file"
+    })
+}
+
 fn media_kind(value: &Value, format: InputFormat, key: &str) -> Option<&'static str> {
     match (format, key, value["type"].as_str()?) {
         (_, _, "input_audio" | "audio") => Some("audio"),
+        (InputFormat::OpenAiJson, "input", "input_image")
+        | (InputFormat::OpenAiJson, "messages", "image_url")
+        | (InputFormat::AnthropicJson, "messages", "image") => Some("image"),
         (InputFormat::OpenAiJson, "input", "input_file")
         | (InputFormat::OpenAiJson, "messages", "file")
         | (InputFormat::AnthropicJson, "messages", "document") => Some("document"),

@@ -6,6 +6,7 @@ use tokenfold_core::transforms::redaction::contains_secret;
 
 #[derive(clap::Args)]
 pub(super) struct Args {
+    /// Anthropic and Gemini require a build with image-resize.
     #[arg(long, value_parser = ["openai", "anthropic", "gemini"])]
     provider: String,
     /// Permit storing the entire original request in the local retrieval store.
@@ -24,6 +25,11 @@ pub(super) fn run(args: Args, global: &GlobalFlags) -> Result<i32, TokenFoldErro
     if !global.experimental || !args.store_originals {
         return Err(refuse(
             "prepare-images requires --experimental and --store-originals",
+        ));
+    }
+    if !cfg!(feature = "image-resize") && args.provider != "openai" {
+        return Err(TokenFoldError::ConfigError(
+            "Anthropic and Gemini require a build with image-resize".into(),
         ));
     }
     if args.provider == "openai" && args.max_edge.is_some() {

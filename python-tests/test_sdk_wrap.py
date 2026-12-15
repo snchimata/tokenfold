@@ -481,6 +481,21 @@ class TestProviderWrappers(unittest.TestCase):
                 self.assertEqual(parts[0]["text"], ORIGINAL)
                 self.assertEqual(len(source.sent), 1)
 
+    def test_responses_screenshot_receipt_keeps_image_opaque(self):
+        source = SyncResponses()
+        receipts = []
+        screenshot = {"type": "computer_screenshot", "image_url": object()}
+        item = {"type": "computer_call_output", "call_id": "screen", "output": screenshot}
+        with Tokenfold() as tf:
+            wrapped = tf.wrap(source, protocol="openai_responses", on_receipt=receipts.append)
+            sent = wrapped.responses.create(model="gpt-4o", input=[item])
+            self.assertIs(sent["input"][0]["output"], screenshot)
+            image, = receipts[0]["passthrough"]
+            self.assertEqual(image, {
+                "kind": "image", "path": "/input/0/output",
+                "token_count": {"basis": "unavailable", "tokens": None},
+            })
+
     def test_responses_custom_tool_output_patches_only_text(self):
         source, receipts = SyncResponses(), []
         custom = {"type": "custom_tool_call", "id": "ctc_keep", "call_id": "custom-one",

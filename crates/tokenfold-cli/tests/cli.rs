@@ -2213,7 +2213,7 @@ fn main() {
 
     // Optional builtins must not hand sensitive input to a PATH extension when absent.
     for (name, enabled) in [
-        ("prepare-images", cfg!(feature = "image-resize")),
+        ("prepare-images", true),
         ("sheet-csv", cfg!(feature = "docs")),
         ("inspect-documents", true),
     ] {

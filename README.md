@@ -1185,20 +1185,21 @@ can restore the CSV byte for byte, not the XLSX.
 
 ### Experimental image preparation
 
-Build with `cargo build --locked -p tokenfold-cli --features image-resize`.
+Standard builds support OpenAI Chat and Responses image detail reduction.
 This is an explicit local preparation step, not a proxy default. It makes no
 provider calls. Use a private directory for the request and output:
 
 ```sh
-target/debug/tokenfold prepare-images --provider anthropic --max-edge 1024 \
+tokenfold prepare-images --provider openai \
   --experimental --store-originals < request.json > prepared.json
 ```
 
 Only direct image parts in the final explicit user turn are eligible.
 `openai` sets Chat or Responses image detail to low without fetching or
-decoding images (omit `--max-edge`). `anthropic` and `gemini` resize inline
-base64 PNG/JPEG images only when the encoding shrinks. The maximum edge
-defaults to 1024 pixels. Input is limited to 16 MiB of JSON, eight candidate
+decoding images (omit `--max-edge`). For `anthropic` and `gemini`, build with
+`cargo build --locked -p tokenfold-cli --features image-resize`. This enables
+local resizing of inline base64 PNG/JPEG images only when the encoding
+shrinks. `--max-edge` defaults to 1024 pixels. Input is limited to 16 MiB of JSON, eight candidate
 images and 4096 pixels per decoded axis. Animated PNG, non-default orientation,
 ambiguous keys, excessive complexity and JSON spellings that cannot round-trip
 except for whitespace are refused. Use lossless input for fine text or diagrams.

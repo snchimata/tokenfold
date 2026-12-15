@@ -8,9 +8,7 @@ mod doctor_store;
 mod documents;
 mod format;
 mod hook;
-#[cfg(feature = "image-resize")]
 mod image_policy;
-#[cfg(feature = "image-resize")]
 mod images;
 mod inspect_receipt;
 mod launch;
@@ -151,7 +149,6 @@ enum Command {
     /// Report document counts and optional page-based estimates without forwarding input.
     InspectDocuments(documents::Args),
     /// Experimentally prepare user images from a provider JSON request on stdin.
-    #[cfg(feature = "image-resize")]
     PrepareImages(images::Args),
     /// Preview, check or explicitly upgrade this CLI through its install channel.
     Update(update::Options),
@@ -631,7 +628,6 @@ fn main() {
         Command::InspectDocuments(args) => documents::run(args),
         #[cfg(feature = "docs")]
         Command::SheetCsv { sheet, workbook } => sheet_csv(global.experimental, &workbook, &sheet),
-        #[cfg(feature = "image-resize")]
         Command::PrepareImages(args) => images::run(args, &global),
         Command::Update(options) => update::run(options, global.json),
         Command::Simulate(args) => simulate_cmd::run(args, &global),
@@ -894,10 +890,6 @@ fn main() {
         },
         Command::Learn { apply } => cmd_learn(&global, apply),
         Command::Launch(args) => launch::run(args, global.config.as_deref()),
-        #[cfg(not(feature = "image-resize"))]
-        Command::External(argv) if argv.first().is_some_and(|s| s == "prepare-images") => Err(
-            TokenFoldError::ConfigError("prepare-images requires a build with image-resize".into()),
-        ),
         #[cfg(not(feature = "docs"))]
         Command::External(argv) if argv.first().is_some_and(|s| s == "sheet-csv") => {
             Err(TokenFoldError::ConfigError(

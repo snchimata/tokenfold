@@ -149,6 +149,8 @@ class _Projection:
         kind = out.get("type")
         if kind in ("function_call_output", "custom_tool_call_output"):
             out["output"] = self.text_parts(item.get("output"), "input_text")
+        elif kind == "computer_call_output" and type(item.get("output")) is dict:
+            out["output"] = self.fields(item["output"], "type")
         elif kind == "custom_tool_call" and type(item.get("input")) is str:
             # Prove the input shape without passing private grammar or file paths to native.
             out["input"] = ""

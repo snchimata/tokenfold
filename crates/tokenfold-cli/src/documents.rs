@@ -73,6 +73,25 @@ fn report(request: &Value, args: &Args) -> Result<Value, &'static str> {
                     .as_array()
                     .map(Vec::as_slice)
                     .unwrap_or_default()
+            } else if key == "contents"
+                && (part.get("functionResponse").is_some()
+                    || part.get("function_response").is_some())
+            {
+                let response = part
+                    .get("functionResponse")
+                    .xor(part.get("function_response"))
+                    .ok_or(INVALID)?;
+                if !response.is_object()
+                    || ["inlineData", "inline_data", "fileData", "file_data"]
+                        .iter()
+                        .any(|k| part.get(*k).is_some())
+                {
+                    return Err(INVALID);
+                }
+                match response.get("parts") {
+                    Some(parts) => parts.as_array().ok_or(INVALID)?.as_slice(),
+                    None => &[],
+                }
             } else {
                 std::slice::from_ref(part)
             };
@@ -182,6 +201,10 @@ mod tests {
             json!({"input":[{"type":"custom_tool_call_output","output":[
                 {"type":"input_file","filename":"private.pdf"},
                 {"type":"input_file","file_id":"opaque"}]}]}),
+            json!({"contents":[{"parts":[{"functionResponse":{"name":"fetch","parts":[
+                {"inlineData":{"mimeType":"application/pdf","data":"opaque"}},
+                {"inlineData":{"mimeType":"text/plain","data":"opaque"}}],
+                "response":{"inlineData":{"mimeType":"application/pdf"}}}}]}]}),
             json!({"contents":[{"parts":[{"inlineData":{"mimeType":"application/pdf","data":"opaque"}},
                 {"file_data":{"mime_type":"text/plain","file_uri":"private"}},
                 {"fileData":{"mimeType":"image/png","fileUri":"private"}},
@@ -231,6 +254,8 @@ mod tests {
     fn refuses_ambiguous_envelopes_and_blobs() {
         for request in [
             json!({"messages":[],"contents":[]}),
+            json!({"contents":[{"parts":[{"functionResponse":{},"function_response":{}}]}]}),
+            json!({"contents":[{"parts":[{"functionResponse":{"parts":{}}}]}]}),
             json!({"contents":[{"parts":[{"fileData":{},"inlineData":{}}]}]}),
             json!({"contents":[{"parts":[{"inlineData":{"mimeType":"application/pdf","mime_type":"text/plain"}}]}]}),
         ] {
