@@ -1495,6 +1495,13 @@ fn forwarding_compression_builder(
         {
             builder = builder.enable("path_fold");
         }
+        if !config
+            .disabled_compressors
+            .iter()
+            .any(|id| id == "terminal_cleanup")
+        {
+            builder = builder.enable("terminal_cleanup");
+        }
         return builder;
     }
     if config.mixed_tool_results

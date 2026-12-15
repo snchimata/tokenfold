@@ -3675,7 +3675,7 @@ fn tool_result_format(
         }
         ContentKind::Prose
             if allow_tool_logs
-                && lossless_mixed(compression)
+                && (lossless_mixed(compression) || counted_lines(compression))
                 && compression.terminal_cleanup_enabled()
                 && !matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'['))
                 && sample.windows(2).any(|pair| pair == b"\x1b[") =>
@@ -4342,10 +4342,26 @@ fn splice_unit(
     let policy = role_policy
         .filter(|_| item.role != "tool")
         .unwrap_or(compression);
+    // Only the terminal parser may fold controls. A dictionary frame here must
+    // come from validated terminal spans, never the generic line fallback.
+    let terminal = line_recipe && item.content.contains('\x1b');
+    let mut terminal_policy;
+    let policy = if terminal {
+        if !policy.terminal_cleanup_enabled() || format != InputFormat::CommandOutput {
+            candidate.extend_from_slice(wire);
+            return Ok(UnitEdit::Inline("no_verified_savings"));
+        }
+        terminal_policy = policy.clone();
+        terminal_policy.disabled.push("line_runs".into());
+        terminal_policy.disabled.push("path_fold".into());
+        &terminal_policy
+    } else {
+        policy
+    };
     let proof = |replacement: &str| {
         replacement.len() < item.content.len()
-            // Neither experimental transform qualifies dictionary fallback.
             && (!line_recipe
+                || terminal
                 || replacement.starts_with("__tf_lines1__\n")
                 || (replacement.starts_with("Paths (brace expansion v1):\n")
                     && policy.enable.iter().any(|id| id == "path_fold")

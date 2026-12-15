@@ -810,13 +810,12 @@ and Anthropic Messages, use this separate lossless proxy recipe:
 tokenfold-proxy --representation folded --compressors line_runs --experimental-line-runs
 ```
 
-All three flags must be explicit. For adjacent sibling paths, use
-`--compressors line_runs,path_fold` instead. No other compressors may be
-added to this recipe. Disabling `path_fold` keeps just the line counts.
-Disabling `line_runs` or `native_folds` still wins. This experiment leaves
-unterminated lines unchanged and requires a decoder that supports
-`__tf_lines1__` and, when enabled, `Paths (brace expansion v1):`.
-Both formats are visible to the model and can affect answers.
+All three flags must be explicit. Only `path_fold` (adjacent sibling paths)
+and `terminal_cleanup` (supported terminal styling) may be added, for example
+`--compressors line_runs,path_fold,terminal_cleanup`. Unsupported escape
+sequences stay inline. Explicit disables take precedence. Use a decoder
+that supports `__tf_lines1__` and the selected path and terminal frames.
+These formats are visible to the model and can affect answers.
 
 For lossless OpenAI Responses and Anthropic Messages tool results, these proxy
 flags opt into mixed text and log folding. Use both flags on the

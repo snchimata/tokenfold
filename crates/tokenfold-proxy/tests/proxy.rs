@@ -7446,16 +7446,25 @@ fn inline_counts_and_paths_require_explicit_flags_and_restore_both_tool_routes()
     let paths: String = (0..24)
         .map(|i| format!("src/jobs/worker/handlers/reader_{i}.rs\n"))
         .collect();
-    for (args, counts, braces) in [
-        (&flags[..4], false, false),
-        (&flags[..5], true, false),
-        (&flags[..], false, false),
-        (&both[..4], false, false),
-        (&both[..5], true, true),
-        (&both[..], true, false),
-        (&neither[..], false, false),
+    let mut full = flags;
+    full[3] = "terminal_cleanup,line_runs,path_fold";
+    full[6] = "terminal_cleanup";
+    let styled: String = (0..40)
+        .map(|i| format!("\x1b[1m\x1b[91merror\x1b[0m: invalid symbol {i}\r\n"))
+        .collect();
+    let unsupported = "\x1b[2Jrefresh output\n".repeat(24);
+    for (args, counts, braces, styles) in [
+        (&flags[..4], false, false, false),
+        (&flags[..5], true, false, false),
+        (&flags[..], false, false, false),
+        (&both[..4], false, false, false),
+        (&both[..5], true, true, false),
+        (&both[..], true, false, false),
+        (&neither[..], false, false, false),
+        (&full[..5], true, true, true),
+        (&full[..], true, true, false),
     ] {
-        let (upstream, received) = spawn_echo_upstream_for(6);
+        let (upstream, received) = spawn_echo_upstream_for(10);
         let proxy = ProxyProcess::start_with_env(
             &format!("http://{upstream}"),
             args,
@@ -7465,6 +7474,8 @@ fn inline_counts_and_paths_require_explicit_flags_and_restore_both_tool_routes()
             (text.as_str(), counts, "__tf_lines1__\nLine counts:\n24x "),
             (text.trim_end(), false, ""),
             (paths.as_str(), braces, "Paths (brace expansion v1):\n"),
+            (styled.as_str(), styles, "__tf_sgr1__\n"),
+            (unsupported.as_str(), false, ""),
         ] {
             for (route, req, path) in tool_result_requests(input) {
                 let wire = serde_json::to_vec(&req).unwrap();
