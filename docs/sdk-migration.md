@@ -432,8 +432,10 @@ returned but can remain on disk until deleted or reclaimed when the namespace
 is full. Each namespace holds up to 128 entries of at most 1 MiB of compact
 JSON each; saving a new key at capacity reclaims an expired entry or raises
 `RefusedError(code="store_full")`. Recognized secret-shaped keys or data
-are refused before writing (`secret_detected`); screen any sensitive data
-before saving rather than relying on pattern detection.
+are refused before writing (`secret_detected`). The screen also checks escaped
+JSON string literals. `load` rechecks older values and returns `secret_detected`
+instead of exposing a match. The entry stays on disk until you delete it or it
+expires and is reclaimed. Screen sensitive data yourself before saving.
 
 ### Local setup and preparation
 

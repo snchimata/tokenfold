@@ -142,6 +142,37 @@ fn shared_context_requires_store_and_refuses_sensitive_content_without_creating_
 }
 
 #[test]
+fn legacy_handoff_secrets_are_not_returned_or_silently_deleted() {
+    use tokenfold_core::retrieval_store::hex_sha256;
+    let dir = StoreDir::new();
+    let client = dir.client("project");
+    let key = "old";
+    assert_eq!(
+        handoff(&client, json!({"op":"save","key":key,"value":true}))["key"],
+        key
+    );
+    let file = dir
+        .0
+        .join("retrieve/.handoff-v1")
+        .join(hex_sha256(b"project"))
+        .join(hex_sha256(key.as_bytes()))
+        .with_extension("tfh");
+    let record = fs::read_to_string(&file).unwrap();
+    let header = record.split_once('\n').unwrap().0;
+    let legacy = json!({"text": r#"{"value":"\u0067hp_synthetic_store_never_a_key"}"#});
+    let bytes = format!("{header}\n{legacy}");
+    fs::write(&file, &bytes).unwrap();
+    let result = handoff(&client, json!({"op":"load","key":key}));
+    assert_eq!(result["error"]["code"], "secret_detected");
+    assert!(!result.to_string().contains("synthetic_store"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), bytes);
+    assert_eq!(
+        handoff(&client, json!({"op":"delete","key":key}))["deleted"],
+        true
+    );
+}
+
+#[test]
 fn shared_context_reports_expiry_and_keeps_strings_exact() {
     let dir = StoreDir::new();
     let client = dir.client("project");

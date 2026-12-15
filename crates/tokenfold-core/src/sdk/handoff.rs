@@ -44,6 +44,8 @@ impl Call {
             Self::Load { key } => {
                 let bytes = handoff.load(&key)?;
                 let value: Value = serde_json::from_slice(&bytes).map_err(|_| Code::Internal)?;
+                // Older records may predate the current secret screen.
+                check_value(&value, 0)?;
                 json!({ "value": value })
             }
             Self::Keys => json!({ "keys": handoff.keys()? }),
