@@ -4205,6 +4205,7 @@ fn splice_unit(
         return Ok(UnitEdit::Inline("no_verified_savings"));
     }
     if item.role == "tool"
+        && item.format == InputFormat::Json
         && let Some(body) = provider::codex_mcp_body(item.content)
     {
         // Change only the inner text, not the frame or retrieval state.
@@ -5682,10 +5683,12 @@ mod tests {
             &format!("{{\"type\":\"text\",\"text\":{escaped_reference}}}"),
         ));
         for rejected in [unlinked, shell, wrong_frame, duplicated, protected] {
-            assert_eq!(
-                run(&rejected, &folded_requested).bytes,
-                rejected.to_string().as_bytes()
-            );
+            for policy in [&folded_requested, &mixed] {
+                assert_eq!(
+                    run(&rejected, policy).bytes,
+                    rejected.to_string().as_bytes()
+                );
+            }
         }
         let disabled = CompressionPolicy::builder()
             .disable("json_minify")

@@ -357,11 +357,12 @@ fn response_item_units<'a>(
     let units = result_text_parts(output, "input_text")
         .map(|(part, content)| {
             let content = content?;
+            let mcp_body = codex_mcp_body(content);
             let framed = mcp
                 && tool.is_some_and(|tool| !tool.is_empty())
                 && part.is_none()
                 && content.len() >= policy.min_content_tokens
-                && codex_mcp_body(content).is_some_and(|body| {
+                && mcp_body.is_some_and(|body| {
                     codex_mcp_can_shrink(
                         body,
                         super::lossless_mixed(selection.compression),
@@ -372,7 +373,8 @@ fn response_item_units<'a>(
                             expired,
                         ) == Some(true))
                 });
-            if expired() || skip(content) {
+            // A rejected MCP frame must not re-enter through mixed-text selection.
+            if (!framed && mcp_body.is_some()) || expired() || skip(content) {
                 return None;
             }
             let command_json = exec
