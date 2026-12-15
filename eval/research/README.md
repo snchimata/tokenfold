@@ -237,6 +237,7 @@ Use exactly these fields (see `fixture()` in the test for a complete example):
 For each provider and arm, divide total reads by total input, including
 Anthropic writes and reads. Shares are fractions; `delta_pp` is proxy minus
 direct in percentage points. Exit 0 requires both unrounded differences to
-be at least −2 points and both arms of each provider to show cache reads
-after the first turns. First-turn hits alone cannot establish reuse. Exit 1
+be at least −2 points. Each provider must have at least one matched
+workload where both arms show cache reads after the first turn. First-turn
+hits or warm hits on disjoint workloads cannot establish paired reuse. Exit 1
 means a miss or inconclusive reuse; exit 2 means invalid input.

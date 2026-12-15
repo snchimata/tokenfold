@@ -299,6 +299,9 @@ def tokenfold_transform(container, argv, source, seconds, limit):
         cd.require(len(payload) <= len(source) and (receipt["status"] == "compressed") == changed
                    and applied == ({compressor} if changed else set()),
                    "Tokenfold reply does not match the isolated compressor treatment")
+        if changed and compressor == "json_minify":
+            cd.require(cd.minified_hash(source) == cd.hash_bytes(payload),
+                       "isolated minification changed more than JSON whitespace")
         if changed and compressor == "json_field_fold":
             cd.require(has_column_frame(payload) and not has_column_frame(source),
                        "isolated column folding did not expose a new column frame")

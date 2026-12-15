@@ -284,6 +284,9 @@ The current local executor is deliberately narrow:
   or `--format command` or `--format text` for log folding. Column folding
   requires `--representation folded` and must emit a new column frame;
   whitespace-only minification does not count as column-fold exposure.
+  For isolated JSON minification, the runner and claim importer independently
+  verify the output digest against the original with only whitespace outside
+  strings removed. Key order, number spelling and escapes must match exactly.
   The runner checks that a changed payload identifies only that compressor
   as applied in a lossless receipt. A no-op stays a no-op; redaction is never
   attributed to the compressor. This does not enable an experimental transform,

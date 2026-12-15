@@ -115,13 +115,38 @@ def tokenfold_receipt(receipt_bytes):
     return receipt
 
 
-def verified_native_treatment(treatment, read):
+def minified_hash(source):
+    # Parsing validates the input, but reserialization would change escapes and numbers.
+    try:
+        json.loads(source.decode("utf-8"), object_pairs_hook=_pairs, parse_constant=_not_integer,
+                   parse_int=str, parse_float=str)
+    except (ValueError, RecursionError) as exc:
+        raise ContractError("invalid JSON minification source") from exc
+    compact = bytearray()
+    quoted = escaped = False
+    for byte in source:
+        if not quoted and byte in b" \r\n\t":
+            continue
+        compact.append(byte)
+        if escaped:
+            escaped = False
+        elif byte == ord('"'):
+            quoted = not quoted
+        elif quoted and byte == ord("\\"):
+            escaped = True
+    return hash_bytes(compact)
+
+
+def verified_native_treatment(treatment, read, argv):
     if (not treatment["receipt_hash"] or not treatment["input_hash"] or not treatment["output_hash"]
             or treatment["input_hash"] == treatment["output_hash"]):
         return False
     raw = read(treatment["receipt_hash"])
     try:
         receipt = tokenfold_receipt(raw)
+        if "--compressors=json_minify" in argv or ("--compressors", "json_minify") in zip(argv, argv[1:]):
+            if minified_hash(read(treatment["input_hash"])) != treatment["output_hash"]:
+                return False
     except ContractError:
         return False
     return (receipt["status"] == "compressed" and receipt.get("fidelity") == "lossless"
@@ -559,7 +584,8 @@ def _build_report(experiment):
         outcome, reasons = episode_outcome(e, m, tasks, experiment["artifacts"])
         if (m["analysis"]["mode"] == "claim" and m["arms"][e["arm"]]["transformation"] == "tokenfold"
                 and e["treatment"]["disposition"] == "applied"
-                and not verified_native_treatment(e["treatment"], experiment["artifact_reader"])):
+                and not verified_native_treatment(e["treatment"], experiment["artifact_reader"],
+                                                  (m["execution"] or {}).get("tokenfold_argv", []))):
             reasons.append("unverified_native_treatment")
             outcome = "invalid"
         key = (e["task_id"], e["trial_id"], e["arm"])

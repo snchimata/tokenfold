@@ -338,6 +338,28 @@ class Execution(unittest.TestCase):
             result = runner.tokenfold_transform(c, argv, original, 1, 8192)
         self.assertEqual(result["disposition"], "applied")
 
+    def test_isolated_minify_preserves_json_lexemes_and_string_whitespace(self):
+        c = runner.Container({"docker_path": "unused", "image": H}, {})
+        argv = ["/bin/tokenfold", "compress", "-", "--format", "json", "--compressors", "json_minify"]
+        receipt = encode({"schema_version": "2.2", "fidelity": "lossless", "status": "compressed",
+                          "transforms": [{"id": "json_minify", "status": "applied"}]})
+        source = br'{ "answer" : "YES  \" please\\", "v": 1e+02 }'
+        correct = br'{"answer":"YES  \" please\\","v":1e+02}'
+        for output in (correct, correct.replace(b"YES", b"NO"), correct.replace(b"  ", b" "),
+                       correct.replace(b"1e+02", b"100"), correct.replace(b"YES", br"\u0059ES")):
+            with self.subTest(output=output), patch.object(c, "invoke", return_value=(output, receipt)):
+                if output == correct:
+                    self.assertEqual(runner.tokenfold_transform(c, argv, source, 1, 8192)["payload"], correct)
+                else:
+                    with self.assertRaisesRegex(ValueError, "minification"):
+                        runner.tokenfold_transform(c, argv, source, 1, 8192)
+                artifacts = {digest(receipt): receipt, digest(source): source}
+                treatment = dict(input_hash=digest(source), output_hash=digest(output), receipt_hash=digest(receipt))
+                self.assertEqual(cd.verified_native_treatment(treatment, artifacts.__getitem__, argv), output == correct)
+
+        with self.assertRaisesRegex(ValueError, "minification"):
+            cd.minified_hash(b'[1 2]')
+
     def test_isolated_candidate_keeps_native_receipt_in_completed_report(self):
         m = executable_manifest(self.root)
         argv = ["/bin/tokenfold", "compress", "-", "--format", "json", "--compressors", "json_minify"]

@@ -56,6 +56,23 @@ class CacheShare(unittest.TestCase):
             pair["proxy"]["turns"].reverse()
         self.assertEqual(cache.score(data)["providers"]["openai"]["status"], "inconclusive")
 
+    def test_warm_reads_must_overlap_on_a_paired_workload(self):
+        data = fixture()
+        for pairs in data["providers"].values():
+            for index, pair in enumerate(pairs):
+                cold, warm = pair["direct" if index % 2 else "proxy"]["turns"]
+                for key in ("cache_read_tokens", "cache_write_tokens"):
+                    if key in cold:
+                        cold[key], warm[key] = warm[key], cold[key]
+        for result in cache.score(data)["providers"].values():
+            self.assertEqual(result["delta_pp"], -2)
+            self.assertEqual(result["status"], "inconclusive")
+
+        data["providers"]["openai"][0] = fixture()["providers"]["openai"][0]
+        results = cache.score(data)["providers"]
+        self.assertEqual(results["openai"]["status"], "pass")
+        self.assertEqual(results["anthropic"]["status"], "inconclusive")
+
     def test_cold_proxy_reads_cannot_mask_missing_warm_hits(self):
         data = fixture()
         for pair in data["providers"]["openai"]:
