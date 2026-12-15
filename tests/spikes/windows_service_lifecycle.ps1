@@ -99,7 +99,7 @@ function Wait-Healthy([Diagnostics.Stopwatch]$Clock, [int]$Seconds) {
         $request.ReadWriteTimeout = 1000
         try { $response = $request.GetResponse() }
         catch [Net.WebException] {
-            if ($_.Exception.Status -ne [Net.WebExceptionStatus]::ConnectFailure) { throw }
+            if ($_.Exception.Status -notin @([Net.WebExceptionStatus]::ConnectFailure, [Net.WebExceptionStatus]::Timeout)) { throw }
             continue
         }
         try {

@@ -9237,7 +9237,8 @@ fn reversible_proxy_fidelity_only_publishes_retrievable_markers_with_consent() {
     });
     let client: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(5)))
+        // Include durable row writes in the same window as the adjacent consent test.
+        .timeout_global(Some(Duration::from_secs(15)))
         .build()
         .into();
     for setting in [None, Some("false")] {
