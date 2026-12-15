@@ -37,20 +37,26 @@ pub(super) fn fold(
                 && cell.as_f64().map(f64::to_bits) == base.as_f64().map(f64::to_bits);
         }
     }
-    let mut pairs = Vec::new();
+    let mut positions = Vec::new();
+    let mut shared = serde_json::Map::new();
+    let mut varying = Vec::new();
     let mut removed = 0;
     for (index, cell) in first.values().enumerate() {
-        if fixed[index] {
+        if fixed[index] && !cols[index].starts_with("__tf_") {
             removed += write_json_checked(cell, &mut *expired).ok()??.len() + 1;
-            pairs.push((index, cell));
+            positions.push(index);
+            shared.insert(cols[index].clone(), cell.clone());
+        } else {
+            fixed[index] = false;
+            varying.push(&cols[index]);
         }
     }
-    if pairs.is_empty() {
+    if positions.is_empty() {
         return None;
     }
     // An all-constant row loses only width - 1 commas, leaving an empty array.
-    removed -= usize::from(pairs.len() == cols.len());
-    let shape = json!({ (FIXED_V1): pairs });
+    removed -= usize::from(varying.is_empty());
+    let shape = json!({ (FIXED_V1): shared, "positions": positions });
     let overhead = SHAPES.len() + 4 + write_json_checked(&shape, &mut *expired).ok()??.len();
     if removed.checked_mul(items.len())? <= overhead {
         return None;
@@ -70,8 +76,7 @@ pub(super) fn fold(
             .collect();
         rows.push(Value::Array(cells));
     }
-    let mut frame = json!({ (COLS): cols });
-    frame[SHAPES] = shape;
+    let mut frame = json!({ (SHAPES): shape, (COLS): varying });
     frame[ROWS] = Value::Array(rows);
     Some(frame)
 }
@@ -100,7 +105,7 @@ mod tests {
         let frame = fold(&mut rows, &cols, &mut || false).unwrap();
         assert_eq!(
             frame[SHAPES],
-            json!({"fixed_v1":[[1,"same\nvalue"],[4,null]]})
+            json!({"all_rows_v1":{"state":"same\nvalue","done":null},"positions":[1,4]})
         );
         assert_eq!(frame[ROWS][1], json!([1, 0.0, [true]]));
         assert_eq!(

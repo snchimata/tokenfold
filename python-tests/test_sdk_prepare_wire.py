@@ -73,7 +73,7 @@ def test_fixed_columns_require_opt_in_and_restore_ordered_json():
             request, protocol="openai_responses", representation="folded", compressors=base + extra
         )
         output = prepared.output["input"][1]["output"]
-        assert ("fixed_v1" in output) == bool(extra)
+        assert ("all_rows_v1" in output) == bool(extra)
         assert tokenfold.restore(output) == text
 
 

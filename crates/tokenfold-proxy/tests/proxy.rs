@@ -7333,7 +7333,7 @@ fn fixed_columns_require_an_explicit_recipe_and_restore_both_tool_formats() {
             let mut restored: Value = serde_json::from_slice(&sent).unwrap();
             let item = restored.pointer_mut(path).unwrap();
             let folded = item.as_str().unwrap();
-            assert_eq!(folded.contains("fixed_v1"), enabled, "{route} {flags:?}");
+            assert_eq!(folded.contains("all_rows_v1"), enabled, "{route} {flags:?}");
             assert!(folded.len() < text.len());
             *item = String::from_utf8(
                 tokenfold_core::decode(folded.as_bytes(), tokenfold_core::DecodeFormat::Json)

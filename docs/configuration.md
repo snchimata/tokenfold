@@ -1971,10 +1971,14 @@ Decoding the entire Responses request does not expand these inner folds.
 
 For repeated JSON records, append `json_fixed_columns` to the four compressors
 above to store constant scalar fields once. This requires lossless folded
-output. The `fixed_v1` layout records zero-based column indices and values in
-`__tf_shapes__`; each row contains just the remaining cells in order. Use
-only with a decoder that supports `fixed_v1`. Older versions may reject the
-frame or return it unchanged. Omit this ID to retain the prior layout.
+output. In `__tf_shapes__`, `all_rows_v1` names the constants and `positions`
+gives their zero-based positions in the same order. Each row contains only
+the varying cells. Preserve key order and use a matching decoder. Older
+versions may reject the frame or return it unchanged.
+
+This is an experimental layout for consumers that decode before reading.
+Models reading folded rows directly can misidentify fields even when the
+decoder restores every value. Omit this ID to retain the prior layout.
 
 By default, Responses WebSocket upgrades receive a local `426` after admission
 so compatible clients retry over HTTP/SSE. For a trusted non-browser client,

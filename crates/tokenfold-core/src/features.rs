@@ -228,7 +228,7 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
             features.push(FeatureStatus::new(
                 json_fold::FIXED_ID,
                 "1.0.0",
-                false,
+                true,
                 reason,
             ));
         }
@@ -390,6 +390,28 @@ pub fn snapshot(policy: &CompressionPolicy) -> FeatureSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_column_status_requires_the_parent_fold() {
+        let mut policy = CompressionPolicy::builder()
+            .representation(Representation::Folded)
+            .fidelity(Fidelity::Lossless)
+            .enable(json_fold::TRANSFORM_ID)
+            .enable(json_fold::FIXED_ID)
+            .build()
+            .unwrap();
+        let status = |policy: &CompressionPolicy| {
+            snapshot(policy)
+                .features
+                .into_iter()
+                .find(|f| f.id == json_fold::FIXED_ID)
+                .unwrap()
+        };
+        assert!(status(&policy).experimental);
+        assert!(status(&policy).enabled);
+        policy.disabled.push(json_fold::TRANSFORM_ID.into());
+        assert!(!status(&policy).enabled);
+    }
 
     #[test]
     fn canonical_native_policy_digest_has_a_portable_golden_value() {

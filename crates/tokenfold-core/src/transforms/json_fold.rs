@@ -704,7 +704,7 @@ mod tests {
 
     #[test]
     fn fixed_columns_restore_order_and_exact_literals() {
-        let frame = br#"{"__tf_cols__":["id","role","flags","ratio","aux"],"__tf_shapes__":{"fixed_v1":[[1,"a\"b"],[3,-0.0],[4,null]]},"__tf_rows__":[[1,true],[2,false]]}"#;
+        let frame = br#"{"__tf_cols__":["id","flags"],"__tf_shapes__":{"all_rows_v1":{"role":"a\"b","ratio":-0.0,"aux":null},"positions":[1,3,4]},"__tf_rows__":[[1,true],[2,false]]}"#;
         let expected = br#"[{"id":1,"role":"a\"b","flags":true,"ratio":-0.0,"aux":null},{"id":2,"role":"a\"b","flags":false,"ratio":-0.0,"aux":null}]"#;
         assert_eq!(
             crate::decode(frame, crate::DecodeFormat::Json).unwrap(),
@@ -719,7 +719,7 @@ mod tests {
             || false
         ));
         assert_eq!(checked_column_frames(&parse(frame), || false), Some(true));
-        let constant = br#"{"__tf_cols__":["a"],"__tf_shapes__":{"fixed_v1":[[0,false]]},"__tf_rows__":[[],[]]}"#;
+        let constant = br#"{"__tf_cols__":[],"__tf_shapes__":{"all_rows_v1":{"a":false},"positions":[0]},"__tf_rows__":[[],[]]}"#;
         assert_eq!(
             unfold_json(constant).unwrap(),
             br#"[{"a":false},{"a":false}]"#
@@ -729,18 +729,57 @@ mod tests {
     #[test]
     fn fixed_columns_refuse_ambiguous_metadata_and_wrong_row_width() {
         for (shape, rows) in [
-            (r#"{"fixed_v1":[]}"#, "[[1,2],[3,4]]"),
-            (r#"{"fixed_v1":[[1,0],[0,1]]}"#, "[[],[]]"),
-            (r#"{"fixed_v1":[[1,0],[1,1]]}"#, "[[],[]]"),
-            (r#"{"fixed_v1":[[2,0]]}"#, "[[1],[2]]"),
-            (r#"{"fixed_v1":[[-1,0]]}"#, "[[1],[2]]"),
-            (r#"{"fixed_v1":[[0,{}]]}"#, "[[1],[2]]"),
-            (r#"{"fixed_v1":[[0,[]]]}"#, "[[1],[2]]"),
-            (r#"{"fixed_v1":[[0,1,2]]}"#, "[[1],[2]]"),
-            (r#"{"fixed_v1":[[0,1]],"extra":true}"#, "[[1],[2]]"),
-            (r#"{"fixed_v1":[[0,1]],"fixed_v1":[[0,2]]}"#, "[[1],[2]]"),
-            (r#"{"fixed_v1":[[0,1]]}"#, "[[1],[2,3]]"),
-            (r#"{"fixed_v1":[[0,1]]}"#, "[[1],[]]"),
+            (r#"{"fixed_v1":[[0,1]]}"#, "[[1],[2]]"),
+            (r#"{"all_rows_v1":{},"positions":[]}"#, "[[1,2],[3,4]]"),
+            (
+                r#"{"all_rows_v1":{"c":1,"d":2},"positions":[1,0]}"#,
+                "[[1,2],[3,4]]",
+            ),
+            (
+                r#"{"all_rows_v1":{"c":1,"d":2},"positions":[1,1]}"#,
+                "[[1,2],[3,4]]",
+            ),
+            (
+                r#"{"all_rows_v1":{"c":1},"positions":[3]}"#,
+                "[[1,2],[3,4]]",
+            ),
+            (
+                r#"{"all_rows_v1":{"c":1},"positions":[-1]}"#,
+                "[[1,2],[3,4]]",
+            ),
+            (
+                r#"{"all_rows_v1":{"c":{}},"positions":[0]}"#,
+                "[[1,2],[3,4]]",
+            ),
+            (
+                r#"{"all_rows_v1":{"c":[]},"positions":[0]}"#,
+                "[[1,2],[3,4]]",
+            ),
+            (
+                r#"{"all_rows_v1":{"c":1},"positions":[0,1]}"#,
+                "[[1,2],[3,4]]",
+            ),
+            (
+                r#"{"all_rows_v1":{"c":1},"positions":[0],"extra":true}"#,
+                "[[1,2],[3,4]]",
+            ),
+            (
+                r#"{"all_rows_v1":{"c":1,"c":2},"positions":[0]}"#,
+                "[[1,2],[3,4]]",
+            ),
+            (
+                r#"{"all_rows_v1":{"a":1},"positions":[0]}"#,
+                "[[1,2],[3,4]]",
+            ),
+            (
+                r#"{"all_rows_v1":{"__tf_ref__":1},"positions":[0]}"#,
+                "[[1,2],[3,4]]",
+            ),
+            (r#"{"all_rows_v1":{"c":1},"positions":[0]}"#, "[[1],[2,3]]"),
+            (
+                r#"{"all_rows_v1":{"c":1},"positions":[0]}"#,
+                "[[1,2],[3,4,5]]",
+            ),
         ] {
             let frame = format!(
                 r#"{{"__tf_cols__":["a","b"],"__tf_shapes__":{shape},"__tf_rows__":{rows}}}"#
@@ -755,8 +794,8 @@ mod tests {
     #[test]
     fn fixed_columns_bound_constant_expansion_and_honor_deadlines() {
         let frame = serde_json::json!({
-            (COLS): ["a"],
-            (sparse::SHAPES): {"fixed_v1":[[0,"a".repeat(4096)]]},
+            (COLS): [],
+            (sparse::SHAPES): {"all_rows_v1":{"a":"a".repeat(4096)},"positions":[0]},
             (ROWS): vec![Vec::<Value>::new(); 2048],
         });
         let bytes = serde_json::to_vec(&frame).unwrap();

@@ -9,7 +9,7 @@ use super::{COLS, MIN_ROWS, ROWS};
 
 pub(super) const SHAPES: &str = "__tf_shapes__";
 const ABSENT: i64 = -1;
-pub(super) const FIXED_V1: &str = "fixed_v1";
+pub(super) const FIXED_V1: &str = "all_rows_v1";
 pub(super) const MAX_COLUMNS: usize = 128;
 const MAX_SHAPES: usize = 128;
 
@@ -223,7 +223,7 @@ impl<'a> Frame<'a> {
     ) -> Option<Self> {
         let columns = fields.get(COLS)?.as_array()?;
         let rows = fields.get(ROWS)?.as_array()?;
-        if columns.is_empty() || columns.len() > MAX_COLUMNS || rows.len() < MIN_ROWS {
+        if columns.len() > MAX_COLUMNS || rows.len() < MIN_ROWS {
             return None;
         }
         let mut names_seen = HashSet::new();
@@ -235,43 +235,41 @@ impl<'a> Frame<'a> {
             })
             .collect::<Option<Vec<_>>>()?;
         let (shapes, fixed_count) = match fields.get(SHAPES)? {
-            Value::Object(meta) if meta.len() == 1 => {
-                let fixed = meta.get(FIXED_V1)?.as_array()?;
-                if fixed.is_empty() || fixed.len() > columns.len() {
+            Value::Object(meta) if meta.len() == 2 => {
+                let fixed = meta.get(FIXED_V1)?.as_object()?;
+                let positions = meta.get("positions")?.as_array()?;
+                if fixed.is_empty()
+                    || fixed.len() != positions.len()
+                    || columns.len() + fixed.len() > MAX_COLUMNS
+                {
                     return None;
                 }
-                let mut constants = vec![None; columns.len()];
+                let mut layout: Vec<_> = columns
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, name)| (name, Cell::Inline(i)))
+                    .collect();
                 let mut next = 0;
-                for pair in fixed {
-                    let [index, value] = pair.as_array()?.as_slice() else {
-                        return None;
-                    };
-                    let index = usize::try_from(index.as_u64()?).ok()?;
-                    if expired() || index < next || value.is_object() || value.is_array() {
+                for ((name, value), position) in fixed.iter().zip(positions) {
+                    let index = usize::try_from(position.as_u64()?).ok()?;
+                    if expired()
+                        || index < next
+                        || index > layout.len()
+                        || value.is_object()
+                        || value.is_array()
+                        || name.starts_with("__tf_")
+                        || !names_seen.insert(name)
+                    {
                         return None;
                     }
-                    *constants.get_mut(index)? = Some(value);
+                    layout.insert(index, (name.as_str(), Cell::Fixed(value)));
                     next = index + 1;
                 }
-                let mut inline = 0;
-                let layout = columns
-                    .into_iter()
-                    .zip(constants)
-                    .map(|(name, value)| {
-                        let cell = match value {
-                            Some(value) => Cell::Fixed(value),
-                            None => {
-                                let cell = Cell::Inline(inline);
-                                inline += 1;
-                                cell
-                            }
-                        };
-                        (name, cell)
-                    })
-                    .collect();
                 (vec![layout], fixed.len())
             }
-            Value::Array(shapes) if !shapes.is_empty() && shapes.len() <= MAX_SHAPES => {
+            Value::Array(shapes)
+                if !columns.is_empty() && !shapes.is_empty() && shapes.len() <= MAX_SHAPES =>
+            {
                 (Self::layouts(&columns, shapes, expired)?, 0)
             }
             _ => return None,
