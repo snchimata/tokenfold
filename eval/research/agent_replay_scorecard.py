@@ -423,6 +423,20 @@ def wire_by_agent(comparison):
             left, right = (sum(p[arm]["forwarded_" + unit] for p in pairs) for arm in ("left", "right"))
             item[unit] = {"input": sum(p["left"]["input_" + unit] for p in pairs),
                           "left": left, "right": right, "delta": left - right}
+        item["token_target"] = None
+        if item["prefix_comparable"] and item["tokens"] is not None:
+            # Validated reports follow the pinned order, so the last row is the final turn.
+            cases = {}
+            for pair in pairs:
+                case = cases.setdefault(pair["case"], {"delta": 0})
+                case["delta"] += pair["forwarded_token_delta"]
+                case["final_delta"] = pair["forwarded_token_delta"]
+            wins = sum(case["delta"] < 0 for case in cases.values())
+            final = sum(case["final_delta"] for case in cases.values())
+            item["token_target"] = {
+                "cases": cases, "wins": wins, "final_delta": final,
+                "left_wins": item["tokens"]["delta"] < 0 and final < 0 and 2 * wins > len(cases),
+            }
         result[agent] = item
     return result
 

@@ -92,6 +92,23 @@ class CacheShare(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reused workload"):
             cache.score(data)
 
+    def test_oversized_usage_cannot_outweigh_four_cold_proxy_sessions(self):
+        for provider in cache.PROVIDERS:
+            data = fixture()
+            pairs = data["providers"][provider]
+            for pair in pairs:
+                pair["proxy"]["turns"][1]["cache_read_tokens"] = 0
+            turn = pairs[0]["proxy"]["turns"][1]
+            if provider == "openai":
+                turn["prompt_tokens"] = 1_000_000_000
+            turn["cache_read_tokens"] = 1_000_000_000
+            self.assertEqual(cache.score(data)["providers"][provider]["status"], "pass")
+            if provider == "openai":
+                turn["prompt_tokens"] += 1
+            turn["cache_read_tokens"] += 1
+            with self.subTest(provider=provider), self.assertRaisesRegex(ValueError, "provider counter"):
+                cache.score(data)
+
     def test_invalid_turns(self):
         for changes in ({"prompt_tokens": 0}, {"cache_read_tokens": 101},
                         {"cache_read_tokens": -1}, {"cache_read_tokens": True},

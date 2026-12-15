@@ -51,7 +51,8 @@ def session(provider, arm, seen):
         require(turn["response_ok"] is True, "unsuccessful turn")
         require(pin(turn["prefix_sha256"]) == turns[0]["prefix_sha256"], "prefix changed")
         inputs.append(pin(turn["input_sha256"]))
-        require(all(type(turn[k]) is int and 0 <= turn[k] < 2**64 for k in counters),
+        # Enforce the same per-counter ceiling as tokenfold-proxy/src/usage.rs.
+        require(all(type(turn[k]) is int and 0 <= turn[k] <= 1_000_000_000 for k in counters),
                 "invalid provider counter")
         cached = turn["cache_read_tokens"]
         count = turn["prompt_tokens"]

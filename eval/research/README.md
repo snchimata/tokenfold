@@ -157,6 +157,13 @@ separately. Each total includes every request body, including extra tools and
 cache markers. Negative deltas favor the left arm. An unsuccessful or missing
 forward suppresses that agent's totals; unmatched tokenizers suppress token
 totals. Prefix changes remain visible and still disqualify the strict comparison.
+For each comparable agent, `token_target` reports cumulative and final-turn
+token deltas by pinned case. `left_wins` requires lower total tokens, a lower
+sum of final-turn tokens and a strict majority of cases with fewer cumulative
+tokens. Ties are not wins. The target is null if any prefix comparison fails,
+a request is missing or unsuccessful, or exact tokenizers differ. A case is
+one fixture, not an independently sampled workload family.
+
 These are offline o200k_base counts, not provider billing, cache hits, or model
 quality. Never use an aggregate win to offset a loss on the other agent.
 
@@ -228,7 +235,8 @@ Use exactly these fields (see `fixture()` in the test for a complete example):
 - Turn: `input_sha256` of the same pre-routing workload in both arms,
   `prefix_sha256` of the predeclared stable bytes actually sent upstream
   (constant within the session), `response_ok` = true, and the following
-  integer counters. Never substitute zero for missing usage. Use the final
+  integer counters (0 through 1,000,000,000 each, matching the proxy).
+  Never substitute zero for missing usage. Use the final
   provider observation once per turn, not intermediate stream snapshots.
   - OpenAI: `prompt_tokens` is total input including `cache_read_tokens`.
   - Anthropic: `prompt_tokens` is uncached input; also supply

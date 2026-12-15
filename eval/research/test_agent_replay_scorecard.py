@@ -128,6 +128,7 @@ class ReplayScorecard(unittest.TestCase):
         unmatched = replay.compare(left, right, cases)
         self.assertIsNone(unmatched["token_counts"])
         self.assertIsNone(replay.wire_by_agent(unmatched)["claude"]["tokens"])
+        self.assertIsNone(replay.wire_by_agent(unmatched)["claude"]["token_target"])
         self.assertIsNone(unmatched["rows"][0]["forwarded_token_delta"])
         right["tokenizer"] = dict(tokenizer)
         right["rows"][0].update(input_tokens=9, forwarded_tokens=9)
@@ -147,6 +148,7 @@ class ReplayScorecard(unittest.TestCase):
                        forwarded_tokens=14, forwarded_bytes=changed["input_bytes"] + 20)
         summary = replay.wire_by_agent(replay.compare(left, right, cases))
         self.assertFalse(summary["claude"]["prefix_comparable"])
+        self.assertIsNone(summary["claude"]["token_target"])
         self.assertEqual(summary["claude"]["tokens"]["delta"], -4)
         self.assertEqual(summary["claude"]["bytes"]["delta"], -20)
         self.assertTrue(summary["codex"]["prefix_comparable"])
@@ -159,6 +161,28 @@ class ReplayScorecard(unittest.TestCase):
         right["rows"][0]["input_sha256"] = "f" * 64
         with self.assertRaisesRegex(ValueError, "pinned fixture"):
             replay.compare(left, right, cases)
+
+    def test_wire_target_needs_a_majority_and_lower_total_and_final_turn_tokens(self):
+        def score(deltas):
+            rows = []
+            for case, turns in enumerate(deltas):
+                for turn, delta in enumerate(turns, 1):
+                    left = {"route": replay.CASES["codex"], "response_ok": True,
+                            "forwarded_bytes": 100, "input_bytes": 100,
+                            "forwarded_tokens": 50 + delta, "input_tokens": 50}
+                    rows.append({"case": str(case), "turn": turn, "comparable": True,
+                                 "left": left, "right": dict(left, forwarded_tokens=50),
+                                 "forwarded_token_delta": delta})
+            summary = replay.wire_by_agent({"rows": rows, "token_counts": replay.ESTIMATOR})
+            self.assertIsNone(summary["claude"]["token_target"])
+            return summary["codex"]["token_target"]
+
+        self.assertFalse(score([(0, -30), (0, 0)])["left_wins"])
+        self.assertFalse(score([(-5, 1), (-5, 1)])["left_wins"])
+        self.assertFalse(score([(0, -1), (0, -1), (10, -1)])["left_wins"])
+        result = score([(0, -5), (0, -5), (0, 2)])
+        self.assertEqual((result["wins"], result["final_delta"]), (2, -8))
+        self.assertTrue(result["left_wins"])
 
     def test_rejects_estimated_or_non_plain_text_counter_receipt(self):
         receipt = {"kind": "text", "mode": "observe", "exact": True, "tokens_before": 5,
