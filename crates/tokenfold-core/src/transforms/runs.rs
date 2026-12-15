@@ -141,9 +141,9 @@ fn fold_controls(input: &str, expired: &impl Fn() -> bool, experimental: bool) -
     if original.len() < input.len() {
         return Some(original);
     }
-    let compact = pack_sgr(input, &dictionary, &parts, expired, false).or_else(|| {
+    let compact = pack_sgr(input, &dictionary, &parts, expired, experimental).or_else(|| {
         if experimental {
-            pack_sgr(input, &dictionary, &parts, expired, true)
+            pack_sgr(input, &dictionary, &parts, expired, false)
         } else {
             None
         }
@@ -812,6 +812,15 @@ mod tests {
     fn compact_styles_preserve_visible_text_and_bound_the_inverse() {
         let input = "α\x1b[1m\x1b[91merror\x1b[0m: invalid input\r\n".repeat(80);
         let frame = fold_controls(&input, &|| false, false).unwrap();
+        let short = fold_controls(&input, &|| false, true).unwrap();
+        assert!(short.starts_with(SHORT_SGR));
+        assert!(short.len() < frame.len());
+        assert_eq!(
+            unfold_checked(&short, input.len(), || false)
+                .unwrap()
+                .unwrap(),
+            input.as_bytes()
+        );
         assert!(frame.starts_with(SGR));
         assert!(frame.ends_with(&"αerror: invalid input\r\n".repeat(80)));
         assert!(!frame.contains('\x1b'));

@@ -7474,7 +7474,7 @@ fn inline_counts_and_paths_require_explicit_flags_and_restore_both_tool_routes()
             (text.as_str(), counts, "__tf_lines1__\nLine counts:\n24x "),
             (text.trim_end(), false, ""),
             (paths.as_str(), braces, "Paths (brace expansion v1):\n"),
-            (styled.as_str(), styles, "__tf_sgr1__\n"),
+            (styled.as_str(), styles, "__tf_sgr2__\n"),
             (unsupported.as_str(), false, ""),
         ] {
             for (route, req, path) in tool_result_requests(input) {
