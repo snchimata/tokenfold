@@ -2120,6 +2120,12 @@ fn apply_single_transform(
         | TransformId::LineRuns
         | TransformId::TerminalCleanup) => {
             let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+            if id == TransformId::PathFold && policy.proxy_tool_folds() {
+                return Ok(
+                    transforms::dense_paths::fold_checked(text, || deadline.expired())
+                        .map_or_else(|| bytes.to_vec(), String::into_bytes),
+                );
+            }
             if id == TransformId::TerminalCleanup && policy.proxy_tool_folds() {
                 return Ok(
                     transforms::rust_diagnostics::fold_checked(text, || deadline.expired())

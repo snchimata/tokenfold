@@ -2556,9 +2556,11 @@ fn observe_since(
     let role_policy = (eligible.len() > tool_count).then(|| {
         let mut policy = lossless.clone();
         if policy.proxy_tool_folds() {
-            policy
-                .disabled
-                .extend(["line_runs".into(), "terminal_cleanup".into()]);
+            policy.disabled.extend([
+                "line_runs".into(),
+                "terminal_cleanup".into(),
+                "path_fold".into(),
+            ]);
         }
         policy
             .disabled
@@ -3659,7 +3661,12 @@ fn tool_result_format(
             || lead.starts_with("\x1b[1m\x1b[9");
         let mut previous = "";
         let mut count = 0;
+        let dense_paths = lead.lines().next().is_some_and(|line| {
+            line.rsplit_once('/')
+                .is_some_and(|(dir, name)| dir.contains('/') && name.contains('.'))
+        });
         let eligible = terminal
+            || dense_paths
             || lead.split_terminator('\n').any(|line| {
                 count = if line == previous { count + 1 } else { 1 };
                 previous = line;
@@ -4412,7 +4419,9 @@ fn splice_unit(
     let proof = |replacement: &str| {
         replacement.len() < item.content.len()
             && (!automatic
-                || if terminal
+                || if replacement.starts_with(tokenfold_core::transforms::dense_paths::HEADER) {
+                    replacement.len() <= item.content.len() - item.content.len() / 3
+                } else if terminal
                     && (replacement.ends_with(tokenfold_core::transforms::rust_diagnostics::FOOTER)
                         || replacement.starts_with(tokenfold_core::transforms::progress::HEADER))
                 {
@@ -4428,6 +4437,8 @@ fn splice_unit(
             && (!line_recipe
                 || terminal
                 || replacement.starts_with("__tf_lines1__\n")
+                || (automatic
+                    && replacement.starts_with(tokenfold_core::transforms::dense_paths::HEADER))
                 || (replacement.starts_with("Paths (brace expansion v1):\n")
                     && policy.enable.iter().any(|id| id == "path_fold")
                     && !policy.disabled.iter().any(|id| id == "path_fold")))

@@ -18,6 +18,7 @@ pub(crate) fn is_frame(input: &[u8]) -> bool {
         || super::rust_diagnostics::is_frame(input)
         || input.starts_with(super::pip::HEADER.as_bytes())
         || input.starts_with(b"Progress v1\nPackages: +")
+        || input.starts_with(super::dense_paths::HEADER.as_bytes())
         || input.starts_with(PATHS.as_bytes())
         || input.starts_with(LINES.as_bytes())
         || input.starts_with(SGR.as_bytes())
@@ -324,7 +325,7 @@ fn fold_table(input: &str, expired: &impl Fn() -> bool) -> Option<String> {
     encode(input, &dictionary, &parts, expired)
 }
 
-fn path_component(s: &str) -> bool {
+pub(super) fn path_component(s: &str) -> bool {
     !matches!(s, "" | "." | "..")
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
@@ -570,6 +571,9 @@ pub(crate) fn unfold_checked(
         }
         true
     };
+    if let Some(body) = frame.strip_prefix(super::dense_paths::HEADER) {
+        return super::dense_paths::unfold(body, limit, expired);
+    }
     if let Some(body) = frame.strip_prefix(PATHS) {
         let mut previous = None;
         for row in body.strip_suffix('\n').ok_or_else(invalid)?.split('\n') {

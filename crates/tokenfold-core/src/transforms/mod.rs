@@ -3,6 +3,7 @@
 //! safety validation/rollback). Canonical IDs and ordering live in `crate::modes`.
 
 pub(crate) mod config;
+pub mod dense_paths;
 pub mod diff;
 #[cfg(feature = "html")]
 pub(crate) mod html;

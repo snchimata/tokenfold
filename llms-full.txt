@@ -1113,7 +1113,16 @@ restoration and at least 50% byte savings on the tool text (25% for package upda
 diagnostics, which retain all visible text with a [rustc colors v1] trailer). Counts use
 `__tf_lines1__` and pip uses `Pip output (terminal v1):`. For complete `Packages: +N` redraws,
 `Progress v1` preserves the first and final updates and omits the unchanged
-resolved count from intermediate updates. All are inline;
+resolved count from intermediate updates.
+
+The same defaults compact sorted, unique relative paths with one shared extension
+and at least two directory components per path. Listings must have at least two
+directory groups averaging four or more files each, with at least one-third byte
+savings. The first entry and the last two entries stay literal. In the middle, `src/lib/{read,write}.rs` represents `src/lib/read.rs`
+and `src/lib/write.rs`. This is data, not a shell command. Use `tokenfold decode`
+to recover the complete listing.
+
+All these formats are inline;
 no retrieval store is needed. Custom compressor selections, explicit disables,
 folded representation and stabilization bypass this automatic policy.
 Use `--disable native_folds` to opt out of automatic tool-text folding.

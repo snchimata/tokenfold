@@ -818,7 +818,9 @@ impl CompressionPolicyBuilder {
     #[doc(hidden)]
     pub fn proxy_tool_folds(mut self) -> Self {
         self.proxy_tool_folds = true;
-        self.enable("line_runs").enable("terminal_cleanup")
+        self.enable("line_runs")
+            .enable("terminal_cleanup")
+            .enable("path_fold")
     }
 
     pub fn experimental(mut self, experimental: bool) -> Self {
