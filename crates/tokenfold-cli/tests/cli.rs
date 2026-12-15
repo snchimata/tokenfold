@@ -5217,9 +5217,39 @@ limit = 12
         2
     );
 
+    // Styling changes without line truncation must also preserve the pre-filter bytes.
+    let original_pack = std::fs::read_to_string(&pack).unwrap();
+    std::fs::write(
+        &pack,
+        original_pack.replace("type = \"max_lines\"\nlimit = 12", "type = \"strip_ansi\""),
+    )
+    .unwrap();
+    let styled: String = (0..80)
+        .map(|i| format!("\x1b[1m\x1b[91merror\x1b[0m: broken build {i}\n"))
+        .collect();
+    let styled_hash = blob(styled.as_bytes());
+    let preview = wrapped(&styled_hash, true);
+    assert!(preview.starts_with("error: broken build 0\n"));
+    assert!(preview.contains("[tokenfold:retrieve "));
+    let restored = tokenfold_core::retrieval_store::resolve_markers(
+        preview.as_bytes(),
+        Some(&raw_store),
+        "wrap-test",
+        &["wrap-test".into()],
+        None,
+    )
+    .unwrap();
+    let tokenfold_core::retrieval_store::RetrievalOutcome::Found(restored) = restored else {
+        panic!("filtered output must restore the original capture");
+    };
+    assert_eq!(restored.bytes, styled.as_bytes());
+    assert!(!wrapped(&styled_hash, false).contains("[tokenfold:retrieve "));
+
     let blocked = root.join("not-a-directory");
     std::fs::write(&blocked, b"keep this file").unwrap();
     std::fs::write(&config, config_text(&blocked)).unwrap();
+    assert_eq!(wrapped(&styled_hash, true), styled);
+    std::fs::write(&pack, original_pack).unwrap();
     assert!(
         wrapped(&clean_hash, true) == clean,
         "truncated despite a failed filesystem store"

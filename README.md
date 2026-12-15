@@ -709,7 +709,9 @@ Install only extensions you trust. A missing extension is a usage error
 (exit 2); one that cannot start exits 126.
 
 `tokenfold wrap --store-originals -- cargo test` can shorten long logs while
-keeping the head and tail. When a Tokenfold filter truncates, the output includes a
+keeping the head and tail. With storage enabled, a filter that removes styling
+or lines from command text also preserves the original capture, even when the
+line limit was not reached. A stored preview includes a
 `tokenfold:retrieve` marker; pass its hash to `tokenfold retrieve <hash>` under
 the same retrieval configuration to restore the exact captured bytes. If the
 original is not opted in, is flagged by secret scanning, or cannot be stored or

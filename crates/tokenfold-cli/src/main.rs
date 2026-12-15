@@ -1794,7 +1794,8 @@ fn is_git_status(program: &str, args: &[String]) -> bool {
     false
 }
 
-fn stored_wrap_truncation(
+fn stored_wrap_preview(
+    strategy: &str,
     raw: &[u8],
     mut candidate: Vec<u8>,
     config: &config::Effective,
@@ -1849,7 +1850,7 @@ fn stored_wrap_truncation(
         .store_batch_with_strategy_until(
             &[(raw, namespace.as_str(), Some(ttl))],
             config.retrieval_max_store_bytes,
-            Some(&RetrievalStrategy::new("wrap_truncation", "1.0.0")),
+            Some(&RetrievalStrategy::new(strategy, "1.0.0")),
             expired,
         )
         .ok()??
@@ -2128,7 +2129,7 @@ fn cmd_wrap(
     // filtering, so tokenfold's overlapping filter pack is skipped. Mandatory redaction,
     // generic compression, safety rollback, and the compress-level never_worse guard still run
     // (they live inside compress()).
-    let mut truncation_attempted = false;
+    let mut preview_bypass = None;
     let mut wrap_marker = None;
     let thresholds = policy.thresholds;
     let (pipeline_input, filter_pack_id, filter_version, filter_never_worse_reverted) = if rtk_ran
@@ -2181,10 +2182,25 @@ fn cmd_wrap(
                     .filter
                     .apply_with_truncation_until(&raw, || remaining().is_zero())?
                     .unwrap_or_else(|| (raw.clone(), false));
-                truncation_attempted = truncated;
-                let (bytes, reverted) = if truncated {
-                    let stored = if policy.store_originals && !remaining().is_zero() {
-                        stored_wrap_truncation(&raw, filtered, &resolved.effective, || {
+                // Storing the post-filter pipeline input cannot recover removed styling or lines.
+                let (bytes, reverted) = if truncated || (policy.store_originals && raw != filtered)
+                {
+                    let (strategy, bypass) = if truncated {
+                        ("wrap_truncation", "truncation_not_stored")
+                    } else {
+                        ("wrap_filter", "filter_not_stored")
+                    };
+                    preview_bypass = Some(bypass);
+                    let eligible = truncated
+                        || (matches!(
+                            requested_format,
+                            InputFormat::Auto | InputFormat::CommandOutput
+                        ) && !tokenfold_core::router::plausible_json_container(&raw)
+                            && !tokenfold_core::router::plausible_json_container(&filtered)
+                            && thresholds.shell_size_allowed(&raw)
+                            && enough_tokens(thresholds.min_lossy_tokens));
+                    let stored = if policy.store_originals && eligible && !remaining().is_zero() {
+                        stored_wrap_preview(strategy, &raw, filtered, &resolved.effective, || {
                             remaining().is_zero()
                         })
                     } else {
@@ -2223,17 +2239,17 @@ fn cmd_wrap(
         }
     };
 
-    let preserve_output = preserve_git_status || truncation_attempted || invalid_json;
+    let preserve_output = preserve_git_status || preview_bypass.is_some() || invalid_json;
     let format = if invalid_json {
         InputFormat::CommandOutput
     } else if preserve_output {
-        // Pass the full fallback, or the marked truncation, through mandatory redaction only.
+        // Pass the full fallback, or the marked preview, through mandatory redaction only.
         policy.disabled.extend(
             tokenfold_core::modes::ALL_ENTRIES
                 .iter()
                 .map(|entry| entry.transform_id.as_str().to_owned()),
         );
-        if truncation_attempted {
+        if preview_bypass.is_some() {
             policy.store_originals = false;
         }
         InputFormat::CommandOutput
@@ -2402,7 +2418,9 @@ fn cmd_wrap(
         } else if let Some(bypass) = &output.report.bypass {
             Some(bypass.reason.clone())
         } else {
-            (truncation_attempted && wrap_marker.is_none()).then(|| "truncation_not_stored".into())
+            preview_bypass
+                .filter(|_| wrap_marker.is_none())
+                .map(str::to_owned)
         },
     });
 
