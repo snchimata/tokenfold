@@ -262,6 +262,7 @@ test("Windows distribution transport checks the shipping binary and rejects empt
   const runner = readFileSync(new URL("./qualify-transport.py", import.meta.url), "utf8");
   assert.match(runner, /if not check\(\[harness\], \["distribution_proxy_matches_embedded_binary_path"\]\):\s+return False[\s\S]*for name in PROXY:/);
   assert.match(runner, /for name in PROXY:[\s\S]*passed &= check\(\[harness\], \[name\]\)[\s\S]*proxy\.read_bytes\(\)\).digest\(\) != digest/);
+  assert.match(runner, /for _ in range\(10\):\s+passed &= check\(\[harness\], REFUSALS, threads=2\)\s+if hashlib\.sha256\(proxy\.read_bytes\(\)\)\.digest\(\) != digest/);
 });
 
 test("only superseded PR CI runs share a cancellation group", () => {

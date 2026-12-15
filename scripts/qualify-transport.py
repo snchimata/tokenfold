@@ -6,14 +6,18 @@ import os
 from pathlib import Path
 import subprocess
 
+REFUSALS = (
+    "a_refused_request_with_a_body_returns_the_refusal_instead_of_resetting",
+    "a_full_worker_queue_refuses_a_normal_expect_request_before_continue",
+)
+
 PROXY = (
     "ordinary_websocket_offer_gets_the_complete_http_fallback_response",
     "websocket_relay_requires_verified_tls_and_preserves_early_bytes",
     "retrieval_errors_deliver_full_bodies_on_raw_connection_close",
     "observed_blocks_survive_immediate_upstream_close",
     "retrieval_refusal_delivers_the_full_body_after_client_half_close",
-    "a_refused_request_with_a_body_returns_the_refusal_instead_of_resetting",
-    "a_full_worker_queue_refuses_a_normal_expect_request_before_continue",
+    *REFUSALS,
     "launcher_eof_stops_admission_and_drains_or_forces_active_requests",
     "responses_search_folding_is_explicit_lossless_and_prefix_stable",
     "independent_upstream_phase_timeouts_preserve_response_and_measurement_boundaries",
@@ -33,9 +37,9 @@ SDK = (
 )
 
 
-def check(command, names):
+def check(command, names, threads=1):
     result = subprocess.run(
-        [*command, "--include-ignored", "--exact", "--test-threads=1", "--color", "never", *names],
+        [*command, "--include-ignored", "--exact", f"--test-threads={threads}", "--color", "never", *names],
         stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
     )
     print(result.stdout, flush=True)
@@ -61,6 +65,11 @@ def main():
         passed = True
         for name in PROXY:
             passed &= check([harness], [name])
+            if hashlib.sha256(proxy.read_bytes()).digest() != digest:
+                raise SystemExit("Distribution proxy changed during qualification")
+        # Run both refusal paths together as well as separately. No failed run is discarded.
+        for _ in range(10):
+            passed &= check([harness], REFUSALS, threads=2)
             if hashlib.sha256(proxy.read_bytes()).digest() != digest:
                 raise SystemExit("Distribution proxy changed during qualification")
         return passed
