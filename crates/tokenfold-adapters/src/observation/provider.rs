@@ -224,10 +224,22 @@ pub(super) fn responses_units<'a>(
                             if fields.get("cmd").and_then(Value::as_str).is_some_and(|cmd| !cmd.trim().is_empty()))
                     })
             });
+            // Codex emits a separate timing block before the actual functions.exec output.
+            let timing = link.is_some_and(|(_, call)| {
+                call["type"] == "custom_tool_call"
+                    && call.get("namespace").is_none_or(|ns| ns == "functions")
+                    && tool == Some("exec")
+                    && call["status"] == "completed"
+                    && arguments.as_str().is_some_and(|s| !s.trim().is_empty())
+                    && item["output"][0]["type"] == "input_text"
+                    && item["output"][0]["text"]
+                        .as_str()
+                        .is_some_and(completed_timing)
+            });
             let units = response_item_units(
                 item,
                 &raw,
-                (index, tool, mcp, exec),
+                (index, tool, mcp, exec, timing),
                 selection,
                 guard_numbers,
                 diagnostic,
@@ -330,7 +342,7 @@ pub(super) fn linked_opaque_responses_parts(
 fn response_item_units<'a>(
     item: &'a Value,
     raw: &RawResponseItem<'a>,
-    (index, tool, mcp, exec): (usize, Option<&'a str>, bool, bool),
+    (index, tool, mcp, exec, timing): (usize, Option<&'a str>, bool, bool, bool),
     selection: &Selection<'_>,
     guard_numbers: bool,
     invalid_tool_json: Option<&Cell<bool>>,
@@ -355,6 +367,7 @@ fn response_item_units<'a>(
         Vec::new()
     };
     let units = result_text_parts(output, "input_text")
+        .skip(usize::from(timing))
         .map(|(part, content)| {
             let content = content?;
             let mcp_body = codex_mcp_body(content);
@@ -422,6 +435,18 @@ fn response_item_units<'a>(
         })
         .collect::<Option<Vec<_>>>()?;
     (!units.is_empty()).then_some(units)
+}
+
+fn completed_timing(text: &str) -> bool {
+    text.strip_prefix("Script completed\nWall time ")
+        .and_then(|s| s.strip_suffix(" seconds\nOutput:\n"))
+        .and_then(|s| s.split_once('.'))
+        .is_some_and(|(seconds, tenth)| {
+            (1..=10).contains(&seconds.len())
+                && seconds.bytes().all(|b| b.is_ascii_digit())
+                && tenth.len() == 1
+                && tenth.as_bytes()[0].is_ascii_digit()
+        })
 }
 
 fn after_wall_time(content: &str) -> Option<&str> {

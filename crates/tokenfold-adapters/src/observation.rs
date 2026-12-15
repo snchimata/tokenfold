@@ -5633,6 +5633,57 @@ mod tests {
     }
 
     #[test]
+    fn responses_preserves_completed_code_mode_timing_block() {
+        let timing = "Script completed\nWall time 0.1 seconds\nOutput:\n";
+        let request = json!({"input":[
+            {"type":"custom_tool_call","call_id":"c","name":"exec","namespace":"functions","status":"completed","input":"text(data)"},
+            {"type":"custom_tool_call_output","call_id":"c","output":[
+                {"type":"input_text","text":timing},
+                {"type":"input_text","text":"{  \"a\"  :  [  1,  2,  3  ]  }"}
+            ]}
+        ]});
+        let run = |value: &Value| {
+            compress_observations(
+                AdapterFormat::OpenAiResponses,
+                value.to_string().as_bytes(),
+                &enabled(),
+                &compression_policy(),
+            )
+            .unwrap()
+            .bytes
+        };
+        let mut expected = request.clone();
+        expected["input"][1]["output"][1]["text"] = json!(r#"{"a":[1,2,3]}"#);
+        assert_eq!(run(&request), expected.to_string().as_bytes());
+        let mut native = request.clone();
+        native["input"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("namespace");
+        expected["input"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("namespace");
+        assert_eq!(run(&native), expected.to_string().as_bytes());
+        for (path, bad) in [
+            ("/input/0/namespace", "other"),
+            ("/input/0/status", "failed"),
+            (
+                "/input/1/output/0/text",
+                "Script running\nWall time 0.1 seconds\nOutput:\n",
+            ),
+            (
+                "/input/1/output/0/text",
+                "Script completed\nWall time x.1 seconds\nOutput:\n",
+            ),
+        ] {
+            let mut blocked = request.clone();
+            *blocked.pointer_mut(path).unwrap() = json!(bad);
+            assert_eq!(run(&blocked), blocked.to_string().as_bytes());
+        }
+    }
+
+    #[test]
     fn responses_minifies_only_linked_mcp_text_inside_the_native_frame() {
         let compact = shrinkable_result();
         let value: Value = serde_json::from_str(&compact).unwrap();
