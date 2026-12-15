@@ -6150,6 +6150,21 @@ fn golden_terminal_cleanup_restores_shell_output() {
     let restored = run_stdin(&["decode"], &folded.stdout);
     assert!(restored.status.success());
     assert_eq!(restored.stdout, source.as_bytes());
+
+    let short = "\x1b[1mwarning: missing item\x1b[0m\n".repeat(48);
+    assert_eq!(
+        run_stdin(&options, short.as_bytes()).stdout,
+        short.as_bytes()
+    );
+    let mut experimental = options.to_vec();
+    experimental.push("--experimental");
+    let folded = run_stdin(&experimental, short.as_bytes());
+    assert!(folded.status.success());
+    assert!(folded.stdout.starts_with(b"__tf_sgr2__\n"));
+    assert_eq!(
+        run_stdin(&["decode"], &folded.stdout).stdout,
+        short.as_bytes()
+    );
 }
 
 #[test]

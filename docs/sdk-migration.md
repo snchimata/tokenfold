@@ -531,9 +531,11 @@ For shell output, use `format="build_log"` and
 Complete color, title, hyperlink, and supported mode controls are stored in an
 escaped dictionary rather than emitted as active terminal controls. Restore
 recovers the exact source. Lossless folding also recognizes the exact progress
-redraw sequence `\r\x1b[2K` and preserves both updates. Repeated short
-color sequences can use a compact
-`__tf_sgr1__` frame that keeps diagnostics together and requires a 0.7 decoder.
+redraw sequence `\r\x1b[2K` and preserves both updates. Repeated color
+sequences can use `__tf_sgr1__`. Only the experimental policy (CLI:
+`--experimental --enable terminal_cleanup`) can emit the short-distance
+fallback `__tf_sgr2__`. Exact recovery does not guarantee answer accuracy.
+Both keep the diagnostic text together and require a compatible 0.7 decoder.
 Older terminal frames remain readable. Reversible preparation with an authorized store
 can also replace runs of dense control-only lines with references. Visible
 lines remain inline; unsupported or unfinished controls are not rewritten.

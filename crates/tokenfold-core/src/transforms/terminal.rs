@@ -7,7 +7,7 @@ use super::text_select::{ReversibleTextPlan, SelectionSpan, coalesce_spans, plan
 
 pub(crate) const ID: &str = "terminal_cleanup";
 pub(crate) const VERSION: &str = "1.0.0";
-pub(crate) const FOLD_VERSION: &str = "1.1.0";
+pub(crate) const FOLD_VERSION: &str = "1.2.0";
 
 pub(crate) fn plan_elision(
     text: &str,

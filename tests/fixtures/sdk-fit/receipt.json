@@ -1,7 +1,7 @@
 {
   "kind": "tokenfold.fit",
   "schema_version": "1.0",
-  "feature_digest": "bf98cda4921f85f99e19d0cc7fd6e49f261804a6076988acd25136b6a0e449c3",
+  "feature_digest": "bd2d70cdfd835fd602ec8115485338ebaee1025c646267883449c1e0049a1ef9",
   "format": "json_data",
   "budget_mode": "strict",
   "budget_status": "met",

@@ -420,7 +420,7 @@ mod tests {
             .fidelity(Fidelity::Lossless)
             .build()
             .unwrap();
-        // The ordered digest includes disabled features, including terminal_cleanup 1.1.
+        // The ordered digest includes disabled features, including terminal_cleanup 1.2.
         let snapshot = snapshot(&policy);
         let table = snapshot
             .features
@@ -431,7 +431,7 @@ mod tests {
         assert!(!table.enabled);
         assert_eq!(
             snapshot.feature_digest,
-            "e3fe94b973db0f64409581b05ad7bdf8e6d5c70671b13d9e8e67589cf74d041e"
+            "b2be345475ab59d6dcd8e20f6a6f1aed785ce99ffcc915aa25e05770993a0e4a"
         );
     }
 

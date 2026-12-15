@@ -2120,7 +2120,7 @@ fn apply_single_transform(
         | TransformId::LineRuns
         | TransformId::TerminalCleanup) => {
             let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
-            transforms::runs::fold_checked(text, id, || deadline.expired())
+            transforms::runs::fold_checked(text, id, policy.experimental, || deadline.expired())
                 .map(String::into_bytes)
                 .ok_or_else(|| "compression deadline reached".into())
         }

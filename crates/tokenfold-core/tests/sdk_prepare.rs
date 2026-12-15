@@ -1450,6 +1450,12 @@ fn terminal_cleanup_folds_complete_controls_and_restores_exact_bytes() {
     let frame = decision["output"].as_str().unwrap();
     assert!(frame.starts_with("__tf_sgr1__\n"));
     assert_eq!(restore_wire(json!({"text":frame}))["output"], styled);
+    let short = "\x1b[1mwarning: unmatched field\x1b[0m\n".repeat(48);
+    call["input"]["text"] = json!(short);
+    let decision = prepare_wire(&call);
+    let frame = decision["output"].as_str().unwrap();
+    assert!(!frame.starts_with("__tf_sgr2__\n"));
+    assert_eq!(restore_wire(json!({"text":frame}))["output"], short);
     for control in [
         "\x1b[2J",
         "\x1b]52;c;YQ==\x07",

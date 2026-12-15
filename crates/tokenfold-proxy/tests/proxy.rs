@@ -6764,7 +6764,7 @@ fn enabling_observations_shrinks_only_the_tool_result() {
     let expected = host_feature_digest(&proxy);
     assert_eq!(
         expected,
-        "f6daca536a249656d7ceadae65eb08502252abb2ed42595cd4dd76779d96434b"
+        "83a3c6527a935e63ec782b299b7cd0377eadc1828ffbf0e09e90e56d651ad5cf"
     );
     assert_eq!(
         response.headers()["x-tokenfold-feature-digest"]
@@ -7441,6 +7441,9 @@ fn terminal_styles_require_explicit_lossless_recipe_and_restore_exactly() {
     let text: String = (0..40)
         .map(|i| format!("\x1b[1m\x1b[91merror\x1b[0m: invalid symbol {i}\r\n"))
         .collect();
+    let short: String = (0..40)
+        .map(|i| format!("\x1b[1mwarning: missing key {}\x1b[0m\n", "x".repeat(i + 1)))
+        .collect();
     let bar = "━".repeat(40);
     let progress: String = (0..16)
         .map(|i| format!("\x1b[90m{bar}\x1b[0m {i} MB\r\x1b[2K\x1b[90m{bar}\x1b[0m complete {i}\n"))
@@ -7458,7 +7461,7 @@ fn terminal_styles_require_explicit_lossless_recipe_and_restore_exactly() {
             false,
         ),
     ] {
-        let (upstream, received) = spawn_echo_upstream_for(4);
+        let (upstream, received) = spawn_echo_upstream_for(6);
         let proxy = ProxyProcess::start_with_env(
             &format!("http://{upstream}"),
             args,
@@ -7466,6 +7469,7 @@ fn terminal_styles_require_explicit_lossless_recipe_and_restore_exactly() {
         );
         for (input, header) in [
             (&text, "__tf_sgr1__\n"),
+            (&short, "__tf_sgr2__\n"),
             (&progress, "__tf_nativefold1__\n"),
         ] {
             for (route, req, path) in tool_result_requests(input) {
@@ -7479,7 +7483,11 @@ fn terminal_styles_require_explicit_lossless_recipe_and_restore_exactly() {
                 let mut restored: Value = serde_json::from_slice(&sent).unwrap();
                 let item = restored.pointer_mut(path).unwrap();
                 let output = item.as_str().unwrap();
-                assert_eq!(output.starts_with(header), enabled, "{route} {args:?}");
+                assert_eq!(
+                    output.starts_with(header),
+                    enabled && input != &short,
+                    "{route} {args:?}"
+                );
                 if output != input {
                     assert!(sent.len() < wire.len());
                     *item = String::from_utf8(

@@ -3175,7 +3175,8 @@ or structured status records identify it. A stash-like heading alone is not a Gi
 line endings. Pass the folded text to `restore` to recover the original.
 
 For other plain-text output, opt in with `compressors=["path_fold"]` for path
-listings, `["line_runs"]` for adjacent identical lines, or `["stanza_runs"]`
+listings (including files in distinct folders under a shared root),
+`["line_runs"]` for adjacent identical lines, or `["stanza_runs"]`
 for adjacent identical blocks including their blank-line separators. These lossless folds
 only replace the input when they save tokens; `restore` reproduces the original
 bytes, including line endings. In the CLI, opt in with `--enable <id>` and
@@ -3192,8 +3193,12 @@ For shell output, use `format="build_log"` and
 `compressors=["terminal_cleanup"]` (CLI: `--format command --enable terminal_cleanup`).
 Complete color, title, hyperlink, and supported mode controls are stored in an
 escaped dictionary rather than emitted as active terminal controls. Restore
-recovers the exact source. Repeated short color sequences can use a compact
-`__tf_sgr1__` frame that keeps diagnostics together and requires a 0.7 decoder.
+recovers the exact source. Lossless folding also recognizes the exact progress
+redraw sequence `\r\x1b[2K` and preserves both updates. Repeated color
+sequences can use `__tf_sgr1__`. Only the experimental policy (CLI:
+`--experimental --enable terminal_cleanup`) can emit the short-distance
+fallback `__tf_sgr2__`. Exact recovery does not guarantee answer accuracy.
+Both keep the diagnostic text together and require a compatible 0.7 decoder.
 Older terminal frames remain readable. Reversible preparation with an authorized store
 can also replace runs of dense control-only lines with references. Visible
 lines remain inline; unsupported or unfinished controls are not rewritten.
