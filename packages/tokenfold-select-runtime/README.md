@@ -1,4 +1,4 @@
-﻿# tokenfold-select-runtime 0.7.0b1
+﻿# tokenfold-select-runtime 0.7.0
 
 Lightweight maintained Select v3 runtime. Importing this package does not import
 Torch, load weights, download assets or start a process. It contains no weights.

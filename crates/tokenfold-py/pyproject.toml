@@ -32,7 +32,7 @@ crewai = ["crewai>=1.15.52"]
 langchain = ["langchain-core>=1.9.4"]
 strands = ["strands-agents>=1.69.0"]
 litellm = ["litellm>=1.108.28"]
-select = ["tokenfold-select-runtime==0.7.0b1"]
+select = ["tokenfold-select-runtime>=0.7.0,<0.8.0"]
 
 [tool.maturin]
 # The compiled Cargo artifact is named "tokenfold_py" (see ../Cargo.toml's [lib] comment,

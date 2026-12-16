@@ -3,6 +3,8 @@
 
 ## [Unreleased]
 
+## [0.7.0] - Draft
+
 - Add a Windows Task Scheduler backend for `tokenfold service` with an
   interactive user task and one bounded proxy recovery. Install, restart,
   crash recovery and uninstall passed on a hosted Windows runner.
