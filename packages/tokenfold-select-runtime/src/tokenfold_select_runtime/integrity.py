@@ -70,7 +70,7 @@ def _validate_approval(config, *, expected_python, inspect_model):
     if Path(config['runtime_source']).resolve(strict=True) != Path(__file__).parent.resolve(): raise ValueError('source_path_mismatch')
     if source_digest(config['runtime_source']) != config['runtime_source_sha256']: raise ValueError('source_pin_mismatch')
     if inspect_model:
-        manifest=inspect_bundle(config['bundle'],config['manifest_sha256'])
+        manifest=inspect_bundle(config['bundle'],config['manifest_sha256'],int8=config['precision']=='int8-onnx')
         if manifest['revision'] != config['revision']: raise ValueError('revision_mismatch')
         if config['precision']=='int8-onnx': verify_int8(config['bundle'],manifest['revision'])
     return config

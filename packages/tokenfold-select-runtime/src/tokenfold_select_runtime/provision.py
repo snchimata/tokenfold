@@ -36,7 +36,7 @@ def provision(bundle, manifest_sha256, device, config_out, approved_by, scratch_
     environment=output.with_name(output.name+'.venv')
     # Atomic mkdir reserves this destination. Never replace an existing environment/approval.
     if output.exists(): raise FileExistsError('approval_exists_use_new_destination')
-    manifest=inspect_bundle(bundle,manifest_sha256)
+    manifest=inspect_bundle(bundle,manifest_sha256,int8=int8)
     if int8: verify_int8(bundle,manifest['revision'])
     environment.mkdir()
     venv.EnvBuilder(with_pip=False).create(environment)

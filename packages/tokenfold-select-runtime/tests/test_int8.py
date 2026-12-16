@@ -24,3 +24,14 @@ class Int8Tests(unittest.TestCase):
             (root / 'encoder.int8.onnx').write_bytes(b'wrong')
             with self.assertRaisesRegex(ValueError, 'int8_encoder_pin_mismatch'):
                 ettin._int8_session(root)
+
+    def test_standalone_head_is_pinned_and_bounded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            path = root / 'head.safetensors'
+            path.write_bytes(b'wrong')
+            with self.assertRaisesRegex(ValueError, 'head_pin_mismatch'):
+                ettin.verified_head(root)
+            path.write_bytes(bytes(2368917))
+            with self.assertRaisesRegex(ValueError, 'artifact_byte_limit'):
+                ettin.verified_head(root)

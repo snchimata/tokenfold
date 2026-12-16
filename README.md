@@ -88,6 +88,10 @@ and model-assisted selection are not part of the 0.7 Beta 1 public API. See the
 to reproduce that workflow and the [benchmark notes](#tokenfold-select-v3-benchmarks)
 for its qualification limits.
 
+**CPU without the full checkpoint:** [Download Select v3 INT8](https://huggingface.co/snchimata/tokenfold-select-v3/blob/9ea02d77d716aa2c7e781a03975e33c669bce09b/int8/README.md)
+(272 MB of model files) or [configure the experimental proxy](packages/tokenfold-select-runtime/README.md#experimental-cpu-int8).
+Standard agent launches do not enable model inference.
+
 ## Benchmark highlights
 
 Saved fixture results, not universal savings or downstream quality guarantees:

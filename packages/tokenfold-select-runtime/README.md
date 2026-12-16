@@ -27,25 +27,26 @@ and TF32 disabled; it never falls back to another device/precision.
 
 ### Experimental CPU INT8
 
-Use a writable **copy** of the verified Select v3 bundle. The optional
-encoder uses dynamic INT8 matrix multiplication; pooling and the scoring
-head stay FP32. Rankings can differ. No model or graph ships in the package.
+Download the [standalone CPU bundle](https://huggingface.co/snchimata/tokenfold-select-v3/blob/9ea02d77d716aa2c7e781a03975e33c669bce09b/int8/README.md) with the Hugging Face CLI.
+Only the `int8/` folder is needed. Its model files total 272 MB, excluding
+dependencies. The encoder uses dynamic INT8 matrix multiplication; pooling
+and the scoring head stay FP32. Rankings and score scales can differ.
 
-From this source directory, run the exporter in an isolated environment
-with this runtime installed, its pinned CPU dependencies (including
-Torch 2.11.0+cpu), ONNX 1.23.2 and ONNX Runtime 1.30.0. The exporter
-does not fetch weights. It checks the graph digest before adding
-`encoder.int8.onnx` and never replaces an existing file. Then provision
-a **new** worker environment, not your existing CPU or CUDA approval:
+With this runtime installed, choose a new approval path, replace OWNER
+and create a private scratch directory. Point `--bundle` at the downloaded
+**int8 subdirectory**, not the repository root.
 
 ```sh
-python export_int8.py --bundle /absolute/bundle-copy --manifest-sha256 EXACT_SHA256
-python -m tokenfold_select_runtime provision --device cpu --int8 --bundle /absolute/bundle-copy --manifest-sha256 EXACT_SHA256 --config-out /absolute/int8.json --approved-by OWNER --scratch-root /absolute/caller-owned-scratch
+hf download snchimata/tokenfold-select-v3 --revision 9ea02d77d716aa2c7e781a03975e33c669bce09b --include "int8/*" --local-dir /absolute/select-v3
+python -m tokenfold_select_runtime provision --device cpu --int8 --bundle /absolute/select-v3/int8 --manifest-sha256 03f20f46defab861c35b4684d8dc28e54e0f2171212f0decde0a214dc8dcc18b --config-out /absolute/int8.json --approved-by OWNER --scratch-root /absolute/caller-owned-scratch
 python -m tokenfold_select_runtime verify /absolute/int8.json
 ```
 
-Only the pinned revision and byte-exact graph are accepted. If export
-differs, do not edit the pin. Use the FP32 profile instead. The proxy
+The original manifest identifies the source checkpoint. The runtime verifies
+the separate encoder and head without downloading that checkpoint.
+To rebuild both artifacts from FP32 instead, run `export_int8.py` from
+this source directory using the [export instructions](https://huggingface.co/snchimata/tokenfold-select-v3/blob/9ea02d77d716aa2c7e781a03975e33c669bce09b/int8/README.md#reproduce).
+Never override a failed pin check. The proxy
 requires [explicit reversible forwarding and storage consent](../../docs/configuration.md).
 Provisioning does not activate Select for ordinary Claude or Codex launches.
 

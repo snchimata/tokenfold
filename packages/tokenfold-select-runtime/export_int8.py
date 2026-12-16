@@ -12,13 +12,24 @@ def main():
     args = parser.parse_args()
     os.environ.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
                       HF_HUB_DISABLE_TELEMETRY='1', CUDA_VISIBLE_DEVICES='')
-    from tokenfold_select_runtime.ettin import EttinDevelopmentScorer, INT8_REVISION, verify_encoder
+    from tokenfold_select_runtime.ettin import EttinDevelopmentScorer, INT8_REVISION, verify_encoder, verified_head
 
     scorer = EttinDevelopmentScorer(args.bundle, args.manifest_sha256, development=True,
                                     device='cpu', precision='fp32')
     if scorer.revision != INT8_REVISION:
         raise ValueError('int8_encoder_revision_mismatch')
     target = scorer.root / 'encoder.int8.onnx'
+    head = scorer.root / 'head.safetensors'
+    if not head.exists():
+        from safetensors.torch import load_file, save_file
+        weights = load_file(scorer.root / 'model.safetensors')
+        with TemporaryDirectory(dir=scorer.root) as tmp:
+            output = Path(tmp) / head.name
+            save_file({k:v for k,v in weights.items() if k.startswith('head.')}, output)
+            verified_head(output.parent)
+            os.link(output, head)
+        del weights
+    verified_head(scorer.root)
     if target.exists():
         verify_encoder(scorer.root)
         return
