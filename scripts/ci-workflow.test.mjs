@@ -251,7 +251,9 @@ def record(command, names, threads=1):
     calls.append((names, threads))
     return len(calls) != 2
 main = runner["main"]
-with patch.dict(main.__globals__, check=record), patch.object(os, "name", "nt"), patch.object(sys, "argv", ["probe"]):
+# Only simulate Windows in the runner; argparse must see the host OS.
+from types import SimpleNamespace
+with patch.dict(main.__globals__, check=record, os=SimpleNamespace(name="nt")), patch.object(sys, "argv", ["probe"]):
     assert not main()
 assert calls == [(runner["PROXY"], 1)] + [(runner["REFUSALS"], 2)] * 10 + [(runner["SDK"], 1)]
 `;
