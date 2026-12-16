@@ -142,6 +142,7 @@ jobs:
           persist-credentials: false
       - name: Check native compact image without publishing
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/public-docker
           TOKENFOLD_BUILD_METADATA: ${{ runner.temp }}/compact-build.json
           ARCH: ${{ matrix.arch }}
           MACHINE: ${{ matrix.machine }}

@@ -385,6 +385,8 @@ jobs:
           done
       - if: runner.os == 'Linux'
         name: Install the pinned musl addon and CLI packages on Alpine
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/public-docker
         run: |
           docker run --rm --network none --volume "$GITHUB_WORKSPACE:/io:ro" "node:${{ matrix.node }}-alpine" \
             sh /io/scripts/smoke-sdk-musl-node.sh /io/tarballs "$VERSION"

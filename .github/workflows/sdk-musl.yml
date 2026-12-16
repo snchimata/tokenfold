@@ -37,6 +37,8 @@ jobs:
       - name: Pull pinned Alpine images
         timeout-minutes: 8
         env:
+          # Public pulls must not inherit Docker Hub credentials from the runner.
+          DOCKER_CONFIG: ${{ runner.temp }}/public-docker
           BUILD_ADDONS: ${{ inputs.build_addons }}
         run: |
           pull_image() {
