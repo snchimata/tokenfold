@@ -709,7 +709,7 @@ of the two savings settings. Unselected profiles are inactive. Removing
 Existing targets and explicit or direct policy keep ratios take precedence in
 the CLI, MCP and local proxy. The keep ratio is only used when a request separately opts
 in to pruning, with all existing retrieval and fidelity requirements still
-enforced. The proxy's provider forwarding path does not prune.
+enforced. Provider forwarding defaults to lossless; see [reversible forwarding](#opt-in-to-reversible-provider-forwarding).
 `tokenfold config show` reports the selected name and effective sources
 without showing the approval identity or measurements. A config found
 automatically in a project directory cannot select a profile.
@@ -2285,6 +2285,53 @@ declaration. A recognized MCP alias suppresses duplicate injection; the name
 alone does not prove that the client can execute it or access the same store.
 Replayed tool results containing retrieval references, and results answering
 the retrieval tool itself, are kept byte-for-byte by the observation adapter.
+
+### Experimental Select v3 ranking on a dedicated proxy
+
+After [provisioning and approving a local worker](../packages/tokenfold-select-runtime/README.md),
+pass its configuration directly to the proxy. Do not use a model directory or
+the separate experimental CLI scorer configuration. For a CPU worker,
+the [INT8 setup](../packages/tokenfold-select-runtime/README.md#experimental-cpu-int8)
+uses a separately verified encoder. Pass the resulting approval file
+to the same flag. The proxy never converts a model at launch.
+
+**Upgrading an existing worker?** The runtime source has changed. Provision
+a new approval and environment before switching the proxy to this runtime.
+Do not reuse a previous approval with different source files or edit its
+pins. To roll back, remove `--select-runtime` and restart the proxy.
+
+```sh
+tokenfold-proxy --upstream https://api.openai.com --cache-mode token \
+  --fidelity reversible --retrieval-store-path /private/tokenfold/store \
+  --select-runtime /private/tokenfold/select-runtime.json
+```
+
+The proxy checks the approval at startup and warms a resident worker.
+CUDA warmup includes a synthetic local score so kernel initialization
+happens before the worker accepts user text. An
+invalid approval fails startup. Use only with a trusted client that can
+retrieve omissions and explicitly sends `X-TokenFold-Store-Originals: true`.
+The same authorized namespace, storage and retrieval requirements above apply.
+This flag does not enable storage for ordinary agent launches.
+
+On eligible Chat, Responses and Messages tool results, Core first tries
+structural compression. For unchanged prose with a matching query, the
+worker can rank the original spans against the latest user text. This can
+hide relevant evidence even though the omitted bytes are recoverable.
+The planner keeps the first and last spans and the strongest lexical match.
+It considers the highest-scoring quarter of the spans (including ties)
+for the remaining space rather than filling it with lower-ranked text.
+The scorer does not rewrite the retained spans. A ranked plan must reduce
+the original and not exceed an available lexical text plan's token count.
+
+With this experimental flag, Select can spend up to 2,990 ms from the
+start of request processing on one scoring attempt. A shorter host deadline
+reduces this limit, reserving 10 ms for the planner. CPU inference may add
+seconds to an eligible request. Cold, unavailable,
+busy, over-budget or unqualified scores leave the existing reversible
+planner in control. Count-only operations do not invoke Select. Stable cache
+mode is excluded; the proxy never downloads weights. Omit `--select-runtime`
+to disable ranking. This does not change the SDK, MCP or default proxy.
 
 ### Local compression sessions
 

@@ -85,6 +85,25 @@ pub(crate) fn plan_reversible_checked(
     )
 }
 
+pub(crate) fn plan_ranked_checked(
+    text: &str,
+    query: &str,
+    visible_budget: usize,
+    namespace: &str,
+    expired: &(impl Fn() -> bool + ?Sized),
+    scorer: &dyn crate::budget::ProseScorer,
+) -> Option<ReversibleTextPlan> {
+    plan_with_checked(
+        text,
+        query,
+        visible_budget,
+        namespace,
+        EvidenceProducer::TextSelect,
+        expired,
+        |text, query, budget| rank_units(text, query, budget, true, expired, Some(scorer)),
+    )
+}
+
 pub(crate) fn plan_with_checked(
     text: &str,
     query: &str,
@@ -149,10 +168,24 @@ pub(crate) fn select_units(
     split_sentences: bool,
     expired: &(impl Fn() -> bool + ?Sized),
 ) -> Option<Vec<SelectionSpan>> {
+    rank_units(text, query, budget, split_sentences, expired, None)
+}
+
+fn rank_units(
+    text: &str,
+    query: &str,
+    budget: usize,
+    split_sentences: bool,
+    expired: &(impl Fn() -> bool + ?Sized),
+    scorer: Option<&dyn crate::budget::ProseScorer>,
+) -> Option<Vec<SelectionSpan>> {
     if budget >= text.len() || !query.chars().any(char::is_alphanumeric) {
         return None;
     }
     let mut spans = segments(text, split_sentences, expired)?;
+    if scorer.is_some() && !(2..=24).contains(&spans.len()) {
+        return None;
+    }
     spans.first_mut()?.keep = true;
     spans.last_mut()?.keep = true;
     let protected = spans
@@ -169,14 +202,48 @@ pub(crate) fn select_units(
     if !scores.iter().any(|&score| score > 0.0) {
         return None;
     }
+    let model_scores = if let Some(scorer) = scorer {
+        // Keep the strongest lexical evidence even if the model ranks it last.
+        let best = scores.iter().copied().reduce(f64::max)?;
+        let anchor = spans.get_mut(scores.iter().position(|&score| score == best)?)?;
+        if !anchor.keep {
+            remaining = remaining.checked_sub(anchor.range.len())?;
+            anchor.keep = true;
+        }
+        if expired() || spans.iter().all(|span| span.keep) {
+            return None;
+        }
+        let groups = spans
+            .iter()
+            .map(|span| text[span.range.clone()].to_owned())
+            .collect::<Vec<_>>();
+        let values = scorer.scores(query, &groups)?;
+        if expired() || values.len() != spans.len() || !values.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(values)
+    } else {
+        None
+    };
     let mut ranked: Vec<_> = (0..spans.len())
         .filter(|&index| !spans[index].keep)
         .collect();
+    let priority = model_scores.as_ref().unwrap_or(&scores);
     ranked.sort_unstable_by(|&left, &right| {
-        scores[right]
-            .total_cmp(&scores[left])
+        // Only compare ranks: model scores and lexical scores have different scales.
+        priority[right]
+            .total_cmp(&priority[left])
+            .then_with(|| scores[right].total_cmp(&scores[left]))
             .then_with(|| left.cmp(&right))
     });
+    // The visible budget is a ceiling. Avoid filling it with low-ranked
+    // spans and extra recovery markers. Keep ties at the quartile boundary.
+    if let Some(values) = &model_scores {
+        let mut order = values.clone();
+        order.sort_unstable_by(|a, b| b.total_cmp(a));
+        let cutoff = order[order.len().div_ceil(4) - 1];
+        ranked.retain(|&i| values[i] >= cutoff);
+    }
     for index in ranked {
         if expired() {
             return None;
@@ -436,6 +503,71 @@ mod tests {
         assert!(visible.ends_with("完結。"));
         assert!(visible.contains(answer));
         assert!(visible.len() <= budget);
+    }
+
+    struct Fixed(Option<Vec<f64>>);
+
+    impl crate::budget::ProseScorer for Fixed {
+        fn scores(&self, _: &str, _: &[String]) -> Option<Vec<f64>> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn ranked_plan_keeps_lexical_evidence_and_recovers_the_exact_omission() {
+        let filler = "The harbor crew reviewed the cargo manifest ".repeat(12) + ".\n";
+        let input = format!(
+            "Start.\nRetry delay is seven seconds.\n{filler}Pause before trying again.\nEnd."
+        );
+        let plan = super::plan_ranked_checked(
+            &input,
+            "retry delay",
+            input.len() - filler.len(),
+            "mine",
+            &|| false,
+            &Fixed(Some(vec![0., -100., 1., 2., 0.])),
+        )
+        .unwrap();
+        assert_eq!(plan.originals.len(), 1);
+        assert_eq!(plan.originals[0].bytes, filler.as_bytes());
+        let wire = std::str::from_utf8(&plan.wire).unwrap();
+        assert!(wire.contains("Retry delay is seven seconds."));
+        assert!(wire.contains("Pause before trying again."));
+    }
+
+    #[test]
+    fn ranked_selection_leaves_room_unused_and_keeps_tied_evidence() {
+        let text = "Start. Retry tomorrow. North. South. Noise. More. Extra. End.";
+        let spans = super::rank_units(
+            text,
+            "retry",
+            text.len() - 1,
+            true,
+            &|| false,
+            Some(&Fixed(Some(vec![0., 0., 5., 5., 1., 1., 1., 0.]))),
+        )
+        .unwrap();
+        let kept: String = spans
+            .iter()
+            .filter(|s| s.keep)
+            .map(|s| &text[s.range.clone()])
+            .collect();
+        assert_eq!(kept, "Start. Retry tomorrow. North. South. End.");
+    }
+
+    #[test]
+    fn ranked_selection_rejects_missing_signal_invalid_scores_and_large_batches() {
+        let input = "Start. Retry tomorrow. Pause briefly. End.";
+        let run = |text, query, scores| {
+            super::rank_units(text, query, 30, true, &|| false, Some(&Fixed(scores)))
+        };
+        assert!(run(input, "retry", Some(vec![1.; 4])).is_some());
+        for invalid in [None, Some(vec![1.; 3]), Some(vec![f64::NAN; 4])] {
+            assert!(run(input, "retry", invalid).is_none());
+        }
+        assert!(run(input, "unrelated", Some(vec![1.; 4])).is_none());
+        let large = "Retry. ".repeat(25);
+        assert!(run(&large, "retry", Some(vec![1.; 25])).is_none());
     }
 
     #[test]

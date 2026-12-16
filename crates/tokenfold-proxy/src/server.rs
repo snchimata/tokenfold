@@ -180,6 +180,7 @@ pub struct ProxyConfig {
     pub cache_advisor: bool,
     pub stabilize: bool,
     pub compact_tools: bool,
+    pub select_runtime: Option<Arc<tokenfold_adapters::hybrid_runtime::HybridRuntime>>,
     pub reversible_forwarding: bool,
     pub stable_cache: bool,
     pub envelope_minify: bool,
@@ -1689,6 +1690,24 @@ fn reversible_pruning(config: &ProxyConfig) -> PruningPolicy {
     }
 }
 
+// One inference at most per eligible forwarding request, including planner retries.
+struct RequestRanker {
+    runtime: Arc<tokenfold_adapters::hybrid_runtime::HybridRuntime>,
+    attempted: AtomicBool,
+    started: Instant,
+    limit: Duration,
+}
+
+impl tokenfold_core::budget::ProseScorer for RequestRanker {
+    fn scores(&self, query: &str, groups: &[String]) -> Option<Vec<f64>> {
+        let remaining = self.limit.checked_sub(self.started.elapsed())?;
+        if remaining < Duration::from_millis(10) || self.attempted.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        self.runtime.scores(query, groups, remaining)
+    }
+}
+
 struct ReversibleForward {
     bytes: Vec<u8>,
     report: CompressionReport,
@@ -1707,6 +1726,26 @@ fn prepare_reversible_forwarding(
 ) -> Result<Option<ReversibleForward>, &'static str> {
     use tokenfold_core::pipeline::{format_label, mode_label, task_scope_label};
 
+    let ranked;
+    let policy = if let Some(runtime) = &config.select_runtime
+        && !count_only
+        && session_id.is_none()
+    {
+        let limit = policy
+            .deadline_ms
+            .unwrap_or(3_000)
+            .min(3_000)
+            .saturating_sub(10);
+        ranked = policy.clone().with_prose_scorer(Arc::new(RequestRanker {
+            runtime: Arc::clone(runtime),
+            attempted: AtomicBool::new(false),
+            started,
+            limit: Duration::from_millis(limit),
+        }));
+        &ranked
+    } else {
+        policy
+    };
     let (prepared, injected) = plan_reversible_forwarding_with_provenance(
         format,
         body,
@@ -5346,6 +5385,7 @@ mod response_tests {
                 cache_advisor: false,
                 stabilize: false,
                 compact_tools: false,
+                select_runtime: None,
                 reversible_forwarding: false,
                 stable_cache: observations,
                 envelope_minify: !observations,

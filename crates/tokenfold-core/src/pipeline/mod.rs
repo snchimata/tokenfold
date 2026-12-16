@@ -1441,16 +1441,33 @@ fn apply_transforms(
             policy
                 .text_selection_enabled()
                 .then(|| {
-                    transforms::text_select::plan_reversible_checked(
+                    let baseline = transforms::text_select::plan_reversible_checked(
                         text,
                         query,
                         budget,
                         &policy.retrieval_namespace,
                         &|| deadline.expired(),
                     )
+                    .and_then(&admit);
+                    // Selection is an alternate ordering, never permission to spend
+                    // more tokens than the existing reversible prose candidate.
+                    if let Some(scorer) = &policy.prose_scorer
+                        && let Some(plan) = transforms::text_select::plan_ranked_checked(
+                            text,
+                            query,
+                            budget,
+                            &policy.retrieval_namespace,
+                            &|| deadline.expired(),
+                            scorer.0.as_ref(),
+                        )
+                        && let Some(candidate) = admit(plan)
+                        && baseline.as_ref().is_none_or(|old| candidate.1 <= old.1)
+                    {
+                        return Some(candidate);
+                    }
+                    baseline
                 })
                 .flatten()
-                .and_then(&admit)
                 .or_else(|| {
                     (policy.record_selection_enabled() && !deadline.expired())
                         .then(|| {

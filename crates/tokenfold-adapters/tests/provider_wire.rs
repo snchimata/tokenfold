@@ -4955,3 +4955,65 @@ fn chat_does_not_rewrite_orphaned_or_ambiguous_tool_results() {
         assert!(report.units.is_empty(), "{label}");
     }
 }
+
+#[test]
+fn reversible_prose_ranker_receives_original_groups_and_falls_back_when_unavailable() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tokenfold_core::{
+        Fidelity,
+        budget::{ProseScorer, PruningPolicy},
+    };
+    struct Busy(AtomicBool);
+    impl ProseScorer for Busy {
+        fn scores(&self, query: &str, groups: &[String]) -> Option<Vec<f64>> {
+            assert_eq!(query, "retry delay");
+            assert!(groups.iter().any(|s| s.contains("seven seconds")));
+            self.0.store(true, Ordering::Relaxed);
+            None
+        }
+    }
+    let filler = "The staff reviewed all of the equipment in the port before departure ".repeat(48);
+    let text = format!(
+        "Start.\nRetry delay is seven seconds.\n{filler}.\nPause before trying again.\nEnd."
+    );
+    let policy = CompressionPolicy::builder()
+        .fidelity(Fidelity::Reversible)
+        .representation(Representation::Json)
+        .pruning(PruningPolicy {
+            keep_ratio: Some(0.5),
+            preserve_paths: Vec::new(),
+            retrieval_store: None,
+            retrieval_namespace: None,
+        })
+        .build()
+        .unwrap();
+    for fixture in &FIXTURES[..3] {
+        let wire = fixture
+            .render("queue-1", "queue-1", &fixture.wire(&text))
+            .replace("Check the queue.", "retry delay")
+            .replace("Keep  this", "retry delay");
+        let plan = |policy| {
+            tokenfold_adapters::observation::plan_reversible_forwarding(
+                fixture.format,
+                wire.as_bytes(),
+                policy,
+                std::time::Instant::now(),
+            )
+            .unwrap_or_else(|_| panic!("invalid plan"))
+        };
+        let busy = Arc::new(Busy(AtomicBool::new(false)));
+        let ranked = policy.clone().with_prose_scorer(busy.clone());
+        let fallback = plan(&ranked);
+        assert!(
+            busy.0.load(Ordering::Relaxed),
+            "{:?} {:?}",
+            fixture.format,
+            fallback.reason
+        );
+        assert!(!fallback.originals.is_empty());
+        assert_eq!(fallback.candidate, plan(&policy).candidate);
+    }
+}

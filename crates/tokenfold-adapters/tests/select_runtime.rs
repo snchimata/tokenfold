@@ -209,7 +209,7 @@ impl Fixture {
         let python = PathBuf::from(String::from_utf8(python.stdout).unwrap().trim())
             .canonicalize()
             .unwrap();
-        let value = json!({"python_executable":python,"python_sha256":hex_sha256(&std::fs::read(&python).unwrap()),"runtime_source":source,"runtime_source_sha256":hex_sha256(&data),"runtime_version":"0.6.1","bundle":root,"manifest_sha256":hex_sha256(&manifest),"revision":revision,"device":"cpu","precision":"fp32","approved_by":"test","scratch_root":root,"startup_timeout_ms":startup,"inference_timeout_ms":inference,"cleanup_timeout_ms":100});
+        let value = json!({"python_executable":python,"python_sha256":hex_sha256(&std::fs::read(&python).unwrap()),"runtime_source":source,"runtime_source_sha256":hex_sha256(&data),"runtime_version":"0.6.1","bundle":root,"manifest_sha256":hex_sha256(&manifest),"revision":revision,"device":if mode=="cuda_probe" {"cuda:0"} else {"cpu"},"precision":if mode=="cuda_probe" {"fp32-parameters-bf16-autocast"} else {"fp32"},"approved_by":"test","scratch_root":root,"startup_timeout_ms":startup,"inference_timeout_ms":inference,"cleanup_timeout_ms":100});
         std::fs::write(
             root.join("approval.json"),
             serde_json::to_vec(&value).unwrap(),
@@ -348,6 +348,61 @@ fn queue_policy_has_bounded_defaults() {
     assert!(!RuntimeError::SelectionLimit.attempted());
     assert!(RuntimeError::SelectionLimitAttempted.attempted());
 }
+#[test]
+fn int8_runtime_is_cpu_only_and_reports_its_precision() {
+    let f = Fixture::new("normal", 5000);
+    let mut approval: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(f.root.join("approval.json")).unwrap()).unwrap();
+    approval["precision"] = json!("int8-onnx");
+    let config = SelectRuntimeConfig::from_json(&serde_json::to_vec(&approval).unwrap()).unwrap();
+    assert_eq!(config.scorer_info().precision, "int8-onnx");
+    approval["device"] = json!("cuda:0");
+    assert!(SelectRuntimeConfig::from_json(&serde_json::to_vec(&approval).unwrap()).is_err());
+}
+
+#[test]
+fn cuda_warmup_runs_one_synthetic_score_before_ready() {
+    let f = Fixture::new("cuda_probe", 5000);
+    let d = f.dispatcher(1);
+    for _ in 0..2 {
+        assert!(d.warmup().unwrap().wait().outcome.unwrap().is_empty());
+    }
+    let trace = std::fs::read_to_string(f.root.join("trace")).unwrap();
+    assert_eq!(trace.matches(":score:Select warmup").count(), 1);
+}
+
+#[test]
+fn hybrid_worker_recovers_after_a_cancelled_score() {
+    let f = Fixture::new("hybrid", 5000);
+    let worker =
+        tokenfold_adapters::hybrid_runtime::HybridRuntime::new(&f.root.join("approval.json"))
+            .unwrap();
+    let groups = [
+        "First paragraph.".to_owned(),
+        "Second paragraph.".to_owned(),
+    ];
+    let check_ready = || {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(scores) = worker.scores("normal", &groups, Duration::from_secs(1)) {
+                assert_eq!(scores, [1.25, 1.25]);
+                break;
+            }
+            assert!(Instant::now() < until, "resident worker never became ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    check_ready();
+    assert!(
+        worker
+            .scores("hold", &groups, Duration::from_millis(100))
+            .is_none()
+    );
+    check_ready();
+    drop(worker);
+    f.assert_reaped();
+}
+
 #[test]
 fn two_scores_and_coalesced_warmup_share_a_real_child() {
     let f = Fixture::new("normal", 3000);

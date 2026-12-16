@@ -608,7 +608,16 @@ fn main() {
             std::process::exit(5);
         })
     });
+    let select_runtime = cli.select_runtime.as_deref().map(|path| {
+        Arc::new(
+            tokenfold_adapters::hybrid_runtime::HybridRuntime::new(path).unwrap_or_else(|error| {
+                eprintln!("error: {error}");
+                std::process::exit(2)
+            }),
+        )
+    });
     let config = server::ProxyConfig {
+        select_runtime,
         claude_vertex_prefix,
         wire_debug,
         attribution_agent,

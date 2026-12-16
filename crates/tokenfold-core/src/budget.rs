@@ -60,6 +60,26 @@ impl PartialEq for SharedRetrievalStore {
     }
 }
 
+/// Optional, request-scoped relevance scoring. Never grants permission to omit text.
+pub trait ProseScorer: Send + Sync {
+    fn scores(&self, query: &str, groups: &[String]) -> Option<Vec<f64>>;
+}
+
+#[derive(Clone)]
+pub(crate) struct SharedScorer(pub Arc<dyn ProseScorer>);
+
+impl std::fmt::Debug for SharedScorer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedScorer")
+    }
+}
+
+impl PartialEq for SharedScorer {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 // NOT Eq: `lossy_ratio` holds an f64 (same precedent as `CompressionOutput`/`CompressionReport`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompressionPolicy {
@@ -146,6 +166,7 @@ pub struct CompressionPolicy {
     /// arrays must never be pruned. Ignored when `lossy` is `None`.
     pub lossy_preserve: Vec<String>,
     pub(crate) pruning_query: Option<crate::relevance::PruningQuery>,
+    pub(crate) prose_scorer: Option<SharedScorer>,
     provider_prose_query: Option<crate::relevance::PruningQuery>,
     pub(crate) preserve_patterns: Option<crate::transforms::json_prune::PreservePatterns>,
     #[doc(hidden)]
@@ -359,6 +380,11 @@ impl CompressionPolicy {
                 .disabled
                 .iter()
                 .any(|id| id == crate::transforms::json_prune::TRANSFORM_ID)
+    }
+
+    pub fn with_prose_scorer(mut self, scorer: Arc<dyn ProseScorer>) -> Self {
+        self.prose_scorer = Some(SharedScorer(scorer));
+        self
     }
 
     pub(crate) fn text_selection_enabled(&self) -> bool {
@@ -930,6 +956,7 @@ impl CompressionPolicyBuilder {
             lossy_ratio: self.lossy_ratio.unwrap_or(0.3),
             lossy_preserve: self.lossy_preserve,
             pruning_query: None,
+            prose_scorer: None,
             provider_prose_query: None,
             preserve_patterns: self.preserve_patterns,
             sdk_allowed_unit_paths: None,

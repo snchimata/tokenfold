@@ -52,4 +52,4 @@ while True:
         pairs=[[g['id'],float('nan') if query=='nan' else 1.25] for g in body['groups']]
         if query=='id_mismatch': pairs[0][0]='wrong'
         response=dict(schema_version=1,model_revision='wrong' if query=='revision' else body['model_revision'],scores=pairs)
-        send(id+1 if query=='stale' else id,'scores',dict(response=response,diagnostics=dict(outside_training_group_counts=True,cross_window_context_unqualified=False)))
+        send(id+1 if query=='stale' else id,'scores',dict(response=response,diagnostics=dict(outside_training_group_counts=mode!="hybrid",cross_window_context_unqualified=False)))

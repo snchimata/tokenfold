@@ -62,23 +62,39 @@ class ApprovalTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text()),{'x':1})
             self.assertFalse(path.with_name(path.name+'.pending').exists())
     def test_provision_exact_commands_and_new_environment_reservation(self):
-        for device in ('cpu','cuda:0'):
-            with self.subTest(device=device),tempfile.TemporaryDirectory() as directory:
+        from tokenfold_select_runtime.ettin import INT8_REVISION
+        for device,int8 in (('cpu',False),('cuda:0',False),('cpu',True)):
+            with self.subTest(device=device,int8=int8),tempfile.TemporaryDirectory() as directory:
                 root=Path(directory);output=root/'approval.json';expected=dict(__import__('tokenfold_select_runtime.ettin',fromlist=['ENVIRONMENT']).ENVIRONMENT)
+                if int8: expected['onnxruntime']='1.30.0'
                 expected['torch']='2.11.0+cpu' if device=='cpu' else '2.11.0+cu128'
                 def create(environment):
                     executable=environment/('Scripts/python.exe' if __import__('os').name=='nt' else 'bin/python')
                     executable.parent.mkdir();executable.write_bytes(b'test-python')
                 from types import SimpleNamespace
-                with patch('tokenfold_select_runtime.provision.inspect_bundle',return_value={'revision':'a'*64}),patch('venv.EnvBuilder.create',side_effect=create),patch('subprocess.run',return_value=SimpleNamespace(stdout=json.dumps(expected))) as run:
-                    config=provision(root,'b'*64,device,output,'human',root)
+                with patch('tokenfold_select_runtime.ettin.verify_encoder') as verify,patch('tokenfold_select_runtime.provision.inspect_bundle',return_value={'revision':INT8_REVISION}),patch('venv.EnvBuilder.create',side_effect=create),patch('subprocess.run',return_value=SimpleNamespace(stdout=json.dumps(expected))) as run:
+                    config=provision(root,'b'*64,device,output,'human',root,int8=int8)
+                    self.assertEqual(verify.call_count,int(int8))
+                    self.assertEqual(config['precision']=='int8-onnx',int8)
+                    self.assertEqual('onnxruntime==1.30.0' in run.call_args_list[2].args[0],int8)
                     self.assertEqual(run.call_args_list[0].args[0],[config['python_executable'],'-I','-m','ensurepip','--upgrade','--default-pip'])
-                    self.assertEqual(run.call_args_list[1].args[0],dependency_commands(config['python_executable'],device)[0])
-                    self.assertEqual(run.call_args_list[2].args[0],dependency_commands(config['python_executable'],device)[1])
+                    self.assertEqual(run.call_args_list[1].args[0],dependency_commands(config['python_executable'],device,int8=int8)[0])
+                    self.assertEqual(run.call_args_list[2].args[0],dependency_commands(config['python_executable'],device,int8=int8)[1])
                     self.assertEqual(config['runtime_source_sha256'],source_digest())
                     self.assertEqual(json.loads(output.read_text()),config)
                     with self.assertRaises(FileExistsError): provision(root,'b'*64,device,output,'human',root)
                     self.assertEqual(run.call_count,4)
+    def test_int8_requires_cpu_and_verified_encoder_before_setup(self):
+        from tokenfold_select_runtime.ettin import INT8_REVISION
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            with self.assertRaisesRegex(ValueError,'int8_requires_cpu'):
+                provision(root,'b'*64,'cuda:0',root/'approval.json','human',root,int8=True)
+            with patch('tokenfold_select_runtime.provision.inspect_bundle',return_value={'revision':INT8_REVISION}):
+                with self.assertRaises((ValueError,FileNotFoundError)):
+                    provision(root,'b'*64,'cpu',root/'approval.json','human',root,int8=True)
+            self.assertFalse(list(root.iterdir()))
+
     def test_failed_setup_does_not_approve_or_reuse_environment(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);output=root/'approval.json'
@@ -92,6 +108,11 @@ class ApprovalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             config=dict(python_executable=sys.executable,python_sha256=sha(sys.executable,64*1024*1024),runtime_source=str(Path(worker.__file__).parent),runtime_source_sha256=source_digest(),runtime_version=__version__,bundle=directory,manifest_sha256='a'*64,revision='b'*64,device='cpu',precision='fp32',approved_by='human',scratch_root=directory,startup_timeout_ms=120000,inference_timeout_ms=5000,cleanup_timeout_ms=1000)
             self.assertEqual(validate_approval(config,inspect_model=False),config)
+            int8=dict(config,precision='int8-onnx')
+            with self.assertRaisesRegex(ValueError,'approved_profile_required'):
+                validate_approval(dict(int8,device='cuda:0'),inspect_model=False)
+            with patch('tokenfold_select_runtime.ettin.inspect_bundle',return_value={'revision':int8['revision']}):
+                with self.assertRaisesRegex(ValueError,'int8_revision_mismatch'): validate_approval(int8)
             for key in ('python_sha256','runtime_source_sha256'):
                 changed=dict(config);changed[key]='0'*64
                 with self.assertRaises(ValueError):validate_approval(changed,inspect_model=False)

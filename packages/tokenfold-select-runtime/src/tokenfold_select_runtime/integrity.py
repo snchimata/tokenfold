@@ -37,6 +37,12 @@ def source_digest(directory=None):
         data.extend(name.encode() + b'\0' + raw + b'\0')
     return hashlib.sha256(data).hexdigest()
 
+def verify_int8(bundle, revision):
+    from .ettin import INT8_REVISION, verify_encoder
+    if revision != INT8_REVISION: raise ValueError('int8_revision_mismatch')
+    verify_encoder(Path(bundle))
+
+
 def validate_approval(config, *, inspect_model=True):
     return _validate_approval(config, expected_python=Path(sys.executable), inspect_model=inspect_model)
 
@@ -54,8 +60,8 @@ def _validate_approval(config, *, expected_python, inspect_model):
         if not isinstance(config[key], str) or not re.fullmatch('[0-9a-f]{64}',config[key]): raise ValueError('exact_pin_required')
     if (config['runtime_version'] != __version__ or not isinstance(config['approved_by'],str)
             or not config['approved_by'].strip() or len(config['approved_by'].encode()) > 256
-            or config['device'] not in ('cpu','cuda:0')
-            or config['precision'] != ('fp32' if config['device']=='cpu' else 'fp32-parameters-bf16-autocast')):
+            or (config['device'], config['precision']) not in (
+                ('cpu','fp32'), ('cpu','int8-onnx'), ('cuda:0','fp32-parameters-bf16-autocast'))):
         raise ValueError('approved_profile_required')
     for key,lo,hi in (('startup_timeout_ms',1,120000),('inference_timeout_ms',1000,30000),('cleanup_timeout_ms',1,1000)):
         if type(config[key]) is not int or not lo <= config[key] <= hi: raise ValueError('invalid_timeout')
@@ -66,6 +72,7 @@ def _validate_approval(config, *, expected_python, inspect_model):
     if inspect_model:
         manifest=inspect_bundle(config['bundle'],config['manifest_sha256'])
         if manifest['revision'] != config['revision']: raise ValueError('revision_mismatch')
+        if config['precision']=='int8-onnx': verify_int8(config['bundle'],manifest['revision'])
     return config
 
 

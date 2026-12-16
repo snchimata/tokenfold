@@ -26,6 +26,30 @@ ENVIRONMENT = {'torch': '2.11.0+cu128', 'transformers': '5.19.0', 'safetensors':
                'tokenizers': '0.23.2', 'huggingface_hub': '1.33.0'}
 
 
+INT8_ENVIRONMENT = {'onnxruntime': '1.30.0'}
+INT8_SHA256 = '3f63f24f418788fd43c3d7609f26d1e096ae7c1cd7de9ebac57ce592f2cbc5c0'
+INT8_REVISION = 'fd8231d3cdc1efc46f7a6d7d83ca88b336a953591d63ea431407c8b13b990309'
+
+
+def verify_encoder(root):
+    path = root / 'encoder.int8.onnx'
+    if not path.resolve(strict=True).is_relative_to(root):
+        raise ValueError('int8_encoder_outside_bundle')
+    data = bounded_bytes(path, 266109770)
+    if hashlib.sha256(data).hexdigest() != INT8_SHA256:
+        raise ValueError('int8_encoder_pin_mismatch')
+    return data
+
+
+def _int8_session(root):
+    # Pass only the verified self-contained graph, never a reopenable path.
+    data = verify_encoder(root)
+    import onnxruntime as ort
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 8
+    return ort.InferenceSession(data, options, providers=['CPUExecutionProvider'])
+
+
 def inspect_bundle(directory, manifest_sha256):
     """Caller-pinned, confined byte/geometry inspection, never rights/quality proof."""
     root = Path(directory)
@@ -130,13 +154,16 @@ class EttinDevelopmentScorer:
 
     def __init__(self, directory, manifest_sha256, *, development=False, precision=None, device='cuda:0'):
         if (development is not True or device not in ('cpu', 'cuda:0')
-                or precision != ('fp32' if device == 'cpu' else 'fp32-parameters-bf16-autocast')):
+                or precision not in (('fp32', 'int8-onnx') if device == 'cpu' else ('fp32-parameters-bf16-autocast',))):
             raise ValueError('explicit_ettin_development_precision_required')
+        self.int8 = precision == 'int8-onnx'
         self.device = device
         self.root = Path(directory).resolve()
         self.pin = manifest_sha256
         self.manifest = inspect_bundle(directory, manifest_sha256)
         self.revision = self.manifest['revision']
+        if self.int8 and self.revision != INT8_REVISION:
+            raise ValueError('int8_encoder_revision_mismatch')
         self._tokenizer = self._model = self._torch = None
         self.last_receipt = None
 
@@ -148,7 +175,8 @@ class EttinDevelopmentScorer:
         if any(os.environ.get(key) != value for key, value in required):
             raise ValueError('explicit_cuda0_offline_environment_required' if cuda
                              else 'explicit_cpu_offline_environment_required')
-        for name, expected in ENVIRONMENT.items():
+        versions = ENVIRONMENT | INT8_ENVIRONMENT if self.int8 else ENVIRONMENT
+        for name, expected in versions.items():
             actual = importlib.metadata.version(name)
             if actual != expected and not (name == 'torch' and not cuda and actual in ('2.11.0', '2.11.0+cpu')):
                 raise ValueError('exact_ettin_runtime_environment_required')
@@ -189,7 +217,12 @@ class EttinDevelopmentScorer:
                     if not previous <= start < end <= input_ids.shape[1]:
                         raise ValueError('ordered_nonempty_content_ranges_required')
                     previous = end
-                states = self.encoder(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state[0]
+                if self.encoder is None:
+                    states = torch.from_numpy(self.session.run(None, {'ids': input_ids.numpy()})[0])
+                    if states.shape != (input_ids.shape[1], 768) or states.dtype != torch.float32:
+                        raise ValueError('int8_encoder_state_mismatch')
+                else:
+                    states = self.encoder(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state[0]
                 pooled = torch.stack([states[start:end].mean(0) for start, end in ranges])
                 return self.head(pooled).squeeze(-1)
 
@@ -201,6 +234,9 @@ class EttinDevelopmentScorer:
         model.to(self.device).eval()
         if any(p.device != torch.device(self.device) for p in model.parameters()):
             raise ValueError('actual_cuda0_placement_required' if cuda else 'actual_cpu_placement_required')
+        if self.int8:
+            model.encoder = None
+            model.session = _int8_session(self.root)
         self._torch, self._model = torch, model
 
     def admit(self, request):

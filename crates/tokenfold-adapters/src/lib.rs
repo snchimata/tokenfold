@@ -26,6 +26,7 @@
 pub mod checks;
 pub mod dedup;
 pub mod fit_request;
+pub mod hybrid_runtime;
 pub mod manifest;
 #[cfg(feature = "mcp")]
 pub mod mcp;

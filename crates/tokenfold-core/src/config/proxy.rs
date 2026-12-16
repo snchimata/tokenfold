@@ -42,6 +42,9 @@ pub struct ProxyArgs {
     /// Allow reversible provider forwarding for requests that opt into storing originals.
     #[arg(long, default_value = "lossless", value_parser = ["lossless", "reversible"])]
     pub fidelity: String,
+    /// Approved local Select v3 runtime for experimental reversible prose ranking (CLI only).
+    #[arg(long, value_name = "APPROVAL")]
+    pub select_runtime: Option<std::path::PathBuf>,
     /// Default upstream base URL (e.g. <https://api.openai.com>), fixed at process start.
     #[arg(long)]
     pub upstream: Option<String>,
@@ -337,6 +340,7 @@ impl ProxyArgs {
             && self.model_routes.is_none()
             && self.output_steering.is_none()
             && !self.allow_trim
+            && self.select_runtime.is_none()
             && !self.retrieve_tool
             && self.expand_budget_tokens.is_none()
             && !self.response_cache
@@ -673,6 +677,7 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
                 | "healthcheck"
                 | "mcp_http"
                 | "allow_trim"
+                | "select_runtime"
                 | "retrieve_tool"
                 | "expand_budget_tokens"
                 | "cache_advisor"
@@ -782,6 +787,20 @@ pub fn resolve_proxy_args(argv: Vec<OsString>) -> Result<ResolvedProxyArgs, Prox
         return Err(invalid_value(
             ProxySource::Flag,
             "--stabilize requires standalone stable mode with default fidelity and compression; incompatible with frozen prefixes, envelope minification, automatic caching, steering, schema compaction, observations, trimming, retrieval tools, expansion or WebSocket relay",
+        ));
+    }
+    if args.select_runtime.is_some()
+        && (args.fidelity != "reversible"
+            || args.cache_mode != "token"
+            || args.observe
+            || fixed_body
+            || args.healthcheck
+            || args.websocket_relay
+            || args.allow_trim)
+    {
+        return Err(invalid_value(
+            ProxySource::Flag,
+            "--select-runtime requires --fidelity reversible --cache-mode token and active HTTP compression",
         ));
     }
     if args.retrieve_tool && (args.fidelity != "reversible" || args.observe || fixed_body) {
@@ -1393,6 +1412,28 @@ mod tests {
             );
         }
         assert!(resolve(&[fidelity, expand, "--retrieve-tool"]).is_ok());
+    }
+
+    #[test]
+    fn select_runtime_requires_explicit_reversible_token_mode() {
+        let resolve = |flags: &[&str]| {
+            let mut argv = vec![
+                "tokenfold-proxy".into(),
+                "--select-runtime=approval.json".into(),
+            ];
+            argv.extend(flags.iter().map(OsString::from));
+            resolve_proxy_args(argv)
+        };
+        let fidelity = "--fidelity=reversible";
+        let token = "--cache-mode=token";
+        assert!(resolve(&[token]).is_err());
+        assert!(resolve(&[fidelity, "--cache-mode=stable"]).is_err());
+        for flag in ["--observe", "--no-compress", "--stateless", "--healthcheck"] {
+            assert!(resolve(&[fidelity, token, flag]).is_err());
+        }
+        let active = resolve(&[fidelity, token]).unwrap();
+        assert!(active.args.select_runtime.is_some());
+        assert!(!active.args.uses_default_forwarding_limits());
     }
 
     #[test]
