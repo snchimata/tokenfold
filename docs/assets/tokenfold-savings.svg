@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 352" role="img" aria-labelledby="title desc">
+  <title id="title">4,038 fewer tokens across three requests</title>
+  <desc id="desc">The local proxy counted 11,205 tokens before compression and forwarded 7,167 tokens, a 36 percent reduction.</desc>
+  <rect width="1200" height="352" rx="24" fill="#0c1e30"/>
+  <g font-family="Arial, sans-serif" fill="#f3faff">
+    <text x="44" y="56" font-size="25" fill="#b7cadc">Local proxy demo   /   3 requests</text>
+    <text x="44" y="124" font-size="53" font-weight="bold">4,038 tokens saved</text>
+    <text x="1156" y="123" text-anchor="end" fill="#75f5d6" font-size="42" font-weight="bold">36.0% fewer</text>
+    <path d="M44 159H1156" stroke="#365368"/>
+    <g font-size="28">
+      <text x="44" y="224">Before</text>
+      <text x="44" y="301">After</text>
+      <g fill="#20394d">
+        <rect x="191" y="200" width="810" height="26" rx="13"/>
+        <rect x="191" y="277" width="810" height="26" rx="13"/>
+      </g>
+      <rect x="191" y="200" width="810" height="26" rx="13" fill="#99b6cb"/>
+      <rect x="191" y="277" width="518" height="26" rx="13" fill="#75f5d6"/>
+      <g text-anchor="end" font-weight="bold" font-size="34">
+        <text x="1156" y="225">11,205</text>
+        <text x="1156" y="302" fill="#75f5d6">7,167</text>
+      </g>
+    </g>
+  </g>
+</svg>

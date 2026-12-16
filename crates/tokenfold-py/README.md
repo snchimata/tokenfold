@@ -1,7 +1,14 @@
 # Tokenfold for Python
 
-This branch implements the 0.7 in-process SDK for CPython 3.11 and later. Build and install its wheel to try
-the new interface. Use the [0.6 guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration-0.6.md)
+**Shrink tool results before they enter the conversation.** Prepare data locally,
+check the token counts and send the result through your existing client.
+The Rust engine runs in process without a model or a separate server.
+
+[Supported formats](https://github.com/snchimata/tokenfold#what-can-tokenfold-compress) |
+[Benchmarks and limits](https://github.com/snchimata/tokenfold#benchmark-highlights)
+
+This branch implements the in-process SDK for CPython 3.11 and later. Build and install its wheel to try
+the new interface. Use the [legacy guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration-0.6.md)
 if you are still using the old fit API.
 
 ```python
@@ -32,7 +39,7 @@ With `Tokenfold(store=True, namespace=...)`, use `save`, `load`, `keys`, and
 `delete` to pass exact local context to another process using the same store
 and namespace.
 
-See the [0.7 migration guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md).
+See the [migration guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md).
 
 ## Optional agent tools
 

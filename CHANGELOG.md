@@ -3,7 +3,13 @@
 
 ## [Unreleased]
 
-## [0.7.0] - Draft
+## [0.7.0]
+
+See the [release notes](docs/releases/0.7.0.md) for upgrade steps and validation limits.
+
+- Add experimental Select v3 ranking for eligible prose on a dedicated
+  reversible proxy. Support verified CPU INT8 alongside FP32 and CUDA.
+  Standard agent launches do not load a model or enable storage.
 
 - Add a Windows Task Scheduler backend for `tokenfold service` with an
   interactive user task and one bounded proxy recovery. Install, restart,

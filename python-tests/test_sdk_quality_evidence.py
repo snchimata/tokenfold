@@ -45,7 +45,7 @@ def test_quality_pins_and_visible_readme_claims():
     assert digest(corpus) == pins["corpus_canonical_json_sha256"] == report["corpus_canonical_json_sha256"]
     assert report["model"] == pins["model"] == corpus["protocol"]["request_template"]["model"]
     assert not pins["qualification"] and not report["qualification"]
-    text = (ROOT / "README.md").read_text()
+    text = (ROOT / "docs/benchmarks/history.md").read_text()
     assert "Exact recovery did not guarantee correct model answers" in text
     assert "63.9% on the API response, lossless" in text
     assert "without a versioned source" in text
