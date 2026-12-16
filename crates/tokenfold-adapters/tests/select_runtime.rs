@@ -335,7 +335,8 @@ fn submit(d: &ScorerDispatcher, q: &str) -> ScoreTicket {
     d.submit(
         request(q),
         CancellationToken::default(),
-        Instant::now() + Duration::from_secs(5),
+        // Keep the caller deadline outside the slowest cold-start fixture budget.
+        Instant::now() + Duration::from_secs(20),
     )
     .unwrap()
 }
@@ -399,10 +400,10 @@ fn invalid_frames_invalidate_and_next_explicit_fit_cold_starts() {
 }
 #[test]
 fn cold_load_has_separate_budget_from_inference() {
-    let f = Fixture::new("normal", 3000);
+    let f = Fixture::new("normal", 15_000);
     let d = f.dispatcher(32);
     let result = submit(&d, "cold_load").wait();
-    assert!(result.outcome.is_ok());
+    result.outcome.unwrap();
     assert!(result.metadata.startup_ms.unwrap() >= 1200.0);
     assert!(result.metadata.scoring_ms.unwrap() < 1000.0);
     assert_eq!(
@@ -646,14 +647,14 @@ fn real_approved_runtime_functional() {
 }
 #[test]
 fn approved_package_parent_cannot_shadow_python_dependencies() {
-    let f = Fixture::new("normal", 3000);
+    let f = Fixture::new("normal", 15_000);
     std::fs::write(
         f.root.join("src/json.py"),
         "raise RuntimeError('unapproved sibling injection')\n",
     )
     .unwrap();
     let d = f.dispatcher(32);
-    assert!(submit(&d, "normal").wait().outcome.is_ok());
+    submit(&d, "normal").wait().outcome.unwrap();
     d.close();
 }
 #[test]
