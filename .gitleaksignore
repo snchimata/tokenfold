@@ -15,3 +15,18 @@ c999a247d8af1b65cafc7e3ad80f889e9aa099d0:crates/tokenfold-proxy/tests/proxy.rs:g
 fc82c82271dad549611887ee8329bd673e0c3a13:crates/tokenfold-core/src/transforms/redaction.rs:private-key:220
 fc82c82271dad549611887ee8329bd673e0c3a13:crates/tokenfold-core/src/transforms/redaction.rs:private-key:236
 fc82c82271dad549611887ee8329bd673e0c3a13:crates/tokenfold-core/src/transforms/redaction.rs:private-key:253
+
+# Squash of #64: public tokenizer revision, short PEM fixtures, RFC 6455
+# nonce, synthetic LiteLLM examples and the public npm 0.6.2 SHA-512 digest.
+dfd5a3231c8758c08b65ca0b2bcbc3d0020a7a00:crates/tokenfold-core/tokenizers/README.md:generic-api-key:5
+dfd5a3231c8758c08b65ca0b2bcbc3d0020a7a00:crates/tokenfold-core/src/transforms/redaction.rs:private-key:358
+dfd5a3231c8758c08b65ca0b2bcbc3d0020a7a00:crates/tokenfold-core/src/transforms/redaction.rs:private-key:374
+dfd5a3231c8758c08b65ca0b2bcbc3d0020a7a00:crates/tokenfold-core/src/transforms/redaction.rs:private-key:391
+dfd5a3231c8758c08b65ca0b2bcbc3d0020a7a00:crates/tokenfold-cli/tests/cli.rs:private-key:5106
+dfd5a3231c8758c08b65ca0b2bcbc3d0020a7a00:crates/tokenfold-proxy/src/ws_handshake.rs:generic-api-key:147
+dfd5a3231c8758c08b65ca0b2bcbc3d0020a7a00:crates/tokenfold-proxy/tests/proxy.rs:generic-api-key:2208
+dfd5a3231c8758c08b65ca0b2bcbc3d0020a7a00:crates/tokenfold-proxy/tests/proxy.rs:generic-api-key:2267
+dfd5a3231c8758c08b65ca0b2bcbc3d0020a7a00:crates/tokenfold-proxy/tests/proxy.rs:generic-api-key:2291
+dfd5a3231c8758c08b65ca0b2bcbc3d0020a7a00:docs/integrations/litellm.md:generic-api-key:25
+dfd5a3231c8758c08b65ca0b2bcbc3d0020a7a00:llms-full.txt:generic-api-key:3822
+dfd5a3231c8758c08b65ca0b2bcbc3d0020a7a00:packages/tokenfold/test/install.test.mjs:generic-api-key:139
