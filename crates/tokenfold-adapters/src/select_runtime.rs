@@ -186,7 +186,7 @@ impl SelectRuntimeConfig {
             || a.approved_by.len() > 256
             || !matches!(
                 (a.device.as_str(), a.precision.as_str()),
-                ("cpu", "fp32") | ("cuda:0", "fp32-parameters-bf16-autocast")
+                ("cpu", "fp32" | "int8-onnx") | ("cuda:0", "fp32-parameters-bf16-autocast")
             )
             || !(1..=120000).contains(&a.startup_timeout_ms)
             || !(1000..=30000).contains(&a.inference_timeout_ms)
@@ -525,12 +525,15 @@ impl ScorerDispatcher {
         self.shared.changed.notify_one();
         Ok(ScoreTicket { inner })
     }
+    /// Stop admission and mark queued work closed before cancelling host sessions.
+    pub fn begin_close(&self) {
+        let mut queue = self.shared.queue.lock().unwrap();
+        queue.closing = true;
+        self.shared.changed.notify_all();
+    }
+
     pub fn close(&self) {
-        {
-            let mut queue = self.shared.queue.lock().unwrap();
-            queue.closing = true;
-            self.shared.changed.notify_all();
-        }
+        self.begin_close();
         if self.owner_thread_id == std::thread::current().id() {
             return;
         }
@@ -884,6 +887,13 @@ impl Worker {
             return Err(RuntimeError::ResponseInvalid);
         }
         self.loaded = warmup;
+        // CUDA initializes kernels on first inference, not on weight load.
+        // Keep that cost inside startup, never on the first user's score.
+        if warmup && shared.config.0.device == "cuda:0" {
+            let probe = json!({"schema_version":1,"model_revision":shared.config.0.revision,
+                "query":"Select warmup","groups":[{"id":"0","text":"First paragraph."},{"id":"1","text":"Second paragraph."}]});
+            self.score(shared, job, &probe, &mut ScoreMetadata::default())?;
+        }
         Ok(())
     }
     fn score(
@@ -896,7 +906,7 @@ impl Worker {
         let start = Instant::now();
         let id = self.send("score", body)?;
         let was_loaded = self.loaded;
-        let mut deadline = if was_loaded {
+        let mut deadline = if was_loaded && job.body.is_some() {
             start + Duration::from_millis(shared.config.0.inference_timeout_ms)
         } else {
             self.startup_deadline

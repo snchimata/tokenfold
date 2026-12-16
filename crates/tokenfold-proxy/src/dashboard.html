@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tokenfold · Local proxy</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/dashboard/style.css">
+</head>
+<body>
+<header><b>Tokenfold</b><span>Local proxy · {uptime}s uptime</span></header>
+<main>
+<h1>Proxy overview</h1>
+<p>Read-only snapshot. Reload to update.</p>
+<section class="ledger">
+<h2>Retained savings</h2>
+{savings}
+</section>
+<section>
+<h2>Since startup</h2>
+<dl class="traffic">
+<div><dt>Processed</dt><dd>{processed}</dd></div>
+<div><dt>Refused locally</dt><dd>{refused}</dd></div>
+<div><dt>Queue full</dt><dd>{queue}</dd></div>
+<div><dt>Upstream 429</dt><dd>{limited}</dd></div>
+</dl>
+<p>Queue refusals are included in local refusals. Only final upstream responses count.</p>
+</section>
+<section>
+<h2>Effective settings</h2>
+<dl class="settings">{settings}</dl>
+<p>Change settings in tokenfold.toml and restart the proxy. <a href="/config">View settings as JSON</a></p>
+</section>
+</main>
+</body>
+</html>

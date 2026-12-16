@@ -7,6 +7,113 @@ use std::{
 use tokenfold_adapters::select_runtime::*;
 use tokenfold_core::{fit::CancellationToken, retrieval_store::hex_sha256};
 const FAKE: &str = include_str!("resident_fake.py");
+
+#[test]
+fn sdk_score_handoff_rejects_wrong_or_expired_approval_then_finishes_valid_fit() {
+    use tokenfold_adapters::sdk::submit_score_action;
+    use tokenfold_core::fit::{
+        ContextGroup, ContextRequest, EncodingCounter, FitAction, FitOptions, FitSession,
+        GroupContent, RenderedPayload, TokenCounter,
+    };
+
+    let f = Fixture::new("normal", 3000);
+    let dispatcher = f.dispatcher(2);
+    let counter = EncodingCounter::new("o200k_base").unwrap();
+    let input = || {
+        Box::new(
+            ContextRequest::new(
+                "Which result matters?".into(),
+                vec![
+                    ContextGroup {
+                        id: "required".into(),
+                        content: GroupContent::Text("Keep required context.".into()),
+                        required: true,
+                    },
+                    ContextGroup {
+                        id: "small".into(),
+                        content: GroupContent::Text("Keep the cache result.".into()),
+                        required: false,
+                    },
+                    ContextGroup {
+                        id: "large".into(),
+                        content: GroupContent::Text("Omit large irrelevant result. ".repeat(100)),
+                        required: false,
+                    },
+                ],
+            )
+            .unwrap(),
+        )
+    };
+    let options = || FitOptions {
+        target_tokens: 24,
+        allow_selection: true,
+        counter_id: counter.id().into(),
+        select: Some(dispatcher.scorer_info()),
+        ..Default::default()
+    };
+    let mut disabled = FitSession::new(
+        input(),
+        FitOptions {
+            select: None,
+            ..options()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        disabled.drive(&counter, None).unwrap(),
+        FitAction::Done(_)
+    ));
+    let mut session = FitSession::new(input(), options()).unwrap();
+    let action = session.drive(&counter, None).unwrap();
+    let FitAction::Score { action_id, .. } = &action else {
+        panic!("expected score action");
+    };
+    let action_id = *action_id;
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut wrong = action.clone();
+    if let FitAction::Score { scorer, .. } = &mut wrong {
+        scorer.runtime_id.push_str("-wrong");
+    }
+    assert!(matches!(
+        submit_score_action(&dispatcher, wrong, session.cancellation_token(), until),
+        Err(RuntimeError::Config)
+    ));
+    assert!(matches!(
+        submit_score_action(
+            &dispatcher,
+            action.clone(),
+            session.cancellation_token(),
+            Instant::now()
+        ),
+        Err(RuntimeError::QueueTimeout)
+    ));
+    let cancelled = CancellationToken::default();
+    cancelled.cancel();
+    assert!(matches!(
+        submit_score_action(&dispatcher, action.clone(), cancelled, until),
+        Err(RuntimeError::Cancelled)
+    ));
+    assert!(f.pids().is_empty());
+    let reply = submit_score_action(&dispatcher, action, session.cancellation_token(), until)
+        .unwrap()
+        .wait()
+        .into_reply(action_id)
+        .unwrap();
+    let FitAction::Done(done) = session.drive(&counter, Some(reply)).unwrap() else {
+        panic!("the selected candidate should complete with the built-in counter");
+    };
+    assert!(done.receipt.scorer_succeeded && done.receipt.selection_applied);
+    assert_eq!(done.receipt.groups_kept, ["required", "small"]);
+    assert_eq!(done.receipt.groups_dropped, ["large"]);
+    assert_eq!(
+        done.require_met().unwrap(),
+        &RenderedPayload::Text(
+            "Which result matters?\n\nKeep required context.\n\nKeep the cache result.".into()
+        )
+    );
+    dispatcher.close();
+}
+
 struct Fixture {
     root: PathBuf,
     config: SelectRuntimeConfig,
@@ -102,7 +209,7 @@ impl Fixture {
         let python = PathBuf::from(String::from_utf8(python.stdout).unwrap().trim())
             .canonicalize()
             .unwrap();
-        let value = json!({"python_executable":python,"python_sha256":hex_sha256(&std::fs::read(&python).unwrap()),"runtime_source":source,"runtime_source_sha256":hex_sha256(&data),"runtime_version":"0.6.1","bundle":root,"manifest_sha256":hex_sha256(&manifest),"revision":revision,"device":"cpu","precision":"fp32","approved_by":"test","scratch_root":root,"startup_timeout_ms":startup,"inference_timeout_ms":inference,"cleanup_timeout_ms":100});
+        let value = json!({"python_executable":python,"python_sha256":hex_sha256(&std::fs::read(&python).unwrap()),"runtime_source":source,"runtime_source_sha256":hex_sha256(&data),"runtime_version":"0.6.1","bundle":root,"manifest_sha256":hex_sha256(&manifest),"revision":revision,"device":if mode=="cuda_probe" {"cuda:0"} else {"cpu"},"precision":if mode=="cuda_probe" {"fp32-parameters-bf16-autocast"} else {"fp32"},"approved_by":"test","scratch_root":root,"startup_timeout_ms":startup,"inference_timeout_ms":inference,"cleanup_timeout_ms":100});
         std::fs::write(
             root.join("approval.json"),
             serde_json::to_vec(&value).unwrap(),
@@ -228,7 +335,8 @@ fn submit(d: &ScorerDispatcher, q: &str) -> ScoreTicket {
     d.submit(
         request(q),
         CancellationToken::default(),
-        Instant::now() + Duration::from_secs(5),
+        // Keep the caller deadline outside the slowest cold-start fixture budget.
+        Instant::now() + Duration::from_secs(20),
     )
     .unwrap()
 }
@@ -240,6 +348,61 @@ fn queue_policy_has_bounded_defaults() {
     assert!(!RuntimeError::SelectionLimit.attempted());
     assert!(RuntimeError::SelectionLimitAttempted.attempted());
 }
+#[test]
+fn int8_runtime_is_cpu_only_and_reports_its_precision() {
+    let f = Fixture::new("normal", 5000);
+    let mut approval: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(f.root.join("approval.json")).unwrap()).unwrap();
+    approval["precision"] = json!("int8-onnx");
+    let config = SelectRuntimeConfig::from_json(&serde_json::to_vec(&approval).unwrap()).unwrap();
+    assert_eq!(config.scorer_info().precision, "int8-onnx");
+    approval["device"] = json!("cuda:0");
+    assert!(SelectRuntimeConfig::from_json(&serde_json::to_vec(&approval).unwrap()).is_err());
+}
+
+#[test]
+fn cuda_warmup_runs_one_synthetic_score_before_ready() {
+    let f = Fixture::new("cuda_probe", 5000);
+    let d = f.dispatcher(1);
+    for _ in 0..2 {
+        assert!(d.warmup().unwrap().wait().outcome.unwrap().is_empty());
+    }
+    let trace = std::fs::read_to_string(f.root.join("trace")).unwrap();
+    assert_eq!(trace.matches(":score:Select warmup").count(), 1);
+}
+
+#[test]
+fn hybrid_worker_recovers_after_a_cancelled_score() {
+    let f = Fixture::new("hybrid", 5000);
+    let worker =
+        tokenfold_adapters::hybrid_runtime::HybridRuntime::new(&f.root.join("approval.json"))
+            .unwrap();
+    let groups = [
+        "First paragraph.".to_owned(),
+        "Second paragraph.".to_owned(),
+    ];
+    let check_ready = || {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(scores) = worker.scores("normal", &groups, Duration::from_secs(1)) {
+                assert_eq!(scores, [1.25, 1.25]);
+                break;
+            }
+            assert!(Instant::now() < until, "resident worker never became ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    check_ready();
+    assert!(
+        worker
+            .scores("hold", &groups, Duration::from_millis(100))
+            .is_none()
+    );
+    check_ready();
+    drop(worker);
+    f.assert_reaped();
+}
+
 #[test]
 fn two_scores_and_coalesced_warmup_share_a_real_child() {
     let f = Fixture::new("normal", 3000);
@@ -292,10 +455,10 @@ fn invalid_frames_invalidate_and_next_explicit_fit_cold_starts() {
 }
 #[test]
 fn cold_load_has_separate_budget_from_inference() {
-    let f = Fixture::new("normal", 3000);
+    let f = Fixture::new("normal", 15_000);
     let d = f.dispatcher(32);
     let result = submit(&d, "cold_load").wait();
-    assert!(result.outcome.is_ok());
+    result.outcome.unwrap();
     assert!(result.metadata.startup_ms.unwrap() >= 1200.0);
     assert!(result.metadata.scoring_ms.unwrap() < 1000.0);
     assert_eq!(
@@ -368,9 +531,11 @@ fn full_queue_waiter_cancel_and_expiry_do_not_touch_active_child() {
 }
 #[test]
 fn close_wakes_active_waiters_and_preserves_caller_scratch() {
-    let f = Fixture::new("normal", 3000);
+    let f = Fixture::new("normal", 15000);
     let d = f.dispatcher(32);
     std::fs::write(f.root.join("caller-owned"), "keep").unwrap();
+    // Cold interpreter startup is not part of the active-close deadline.
+    d.warmup().unwrap().wait().outcome.unwrap();
     let active = submit(&d, "hold");
     f.wait_file("active");
     let waiter = submit(&d, "waiter");
@@ -383,6 +548,30 @@ fn close_wakes_active_waiters_and_preserves_caller_scratch() {
         std::fs::read_to_string(f.root.join("caller-owned")).unwrap(),
         "keep"
     );
+    f.assert_reaped();
+}
+#[test]
+fn close_signal_wins_over_subsequent_session_cancellation_for_queued_work() {
+    let f = Fixture::new("normal", 15000);
+    let d = f.dispatcher(2);
+    // Cold interpreter startup is not part of the active-close deadline.
+    d.warmup().unwrap().wait().outcome.unwrap();
+    let active = submit(&d, "hold");
+    f.wait_file("active");
+    let cancellation = CancellationToken::default();
+    let queued = d
+        .submit(
+            request("waiter"),
+            cancellation.clone(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+    // Bindings first establish dispatcher closure, then signal every session.
+    d.begin_close();
+    cancellation.cancel();
+    d.close();
+    assert_eq!(queued.wait().outcome, Err(RuntimeError::Closed));
+    assert_eq!(active.wait().outcome, Err(RuntimeError::Closed));
     f.assert_reaped();
 }
 #[test]
@@ -513,14 +702,14 @@ fn real_approved_runtime_functional() {
 }
 #[test]
 fn approved_package_parent_cannot_shadow_python_dependencies() {
-    let f = Fixture::new("normal", 3000);
+    let f = Fixture::new("normal", 15_000);
     std::fs::write(
         f.root.join("src/json.py"),
         "raise RuntimeError('unapproved sibling injection')\n",
     )
     .unwrap();
     let d = f.dispatcher(32);
-    assert!(submit(&d, "normal").wait().outcome.is_ok());
+    submit(&d, "normal").wait().outcome.unwrap();
     d.close();
 }
 #[test]

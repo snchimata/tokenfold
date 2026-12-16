@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.1",
+  "request_id": "tc-test",
+  "session_id": null,
+  "attempt": 1,
+  "model": null,
+  "policy_revision": null,
+  "estimator": null,
+  "local_before_tokens": null,
+  "local_after_tokens": null,
+  "local_transform_micros": null,
+  "provider_usage": {
+    "prompt_tokens": 11,
+    "completion_tokens": 7,
+    "total_tokens": null,
+    "cache_read_tokens": 5,
+    "cache_write_tokens": 10,
+    "cache_write_1h_tokens": 7
+  },
+  "usage_disposition": "reported",
+  "provider_delta_tokens": null,
+  "completion": "completed",
+  "upstream_status": 200,
+  "auth_kind": "bearer"
+}

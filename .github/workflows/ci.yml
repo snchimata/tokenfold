@@ -30,6 +30,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python eval/test_contextdoctor.py
+      - run: python eval/test_accuracy.py
       - run: python eval/test_contextdoctor_run.py
 
   lint:
@@ -45,6 +46,12 @@ jobs:
         with:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - run: bash scripts/lint-workflows.sh
+      - name: Check public guide exports and development toolchain pins
+        run: |
+          python3 -I scripts/test_generate_llms.py
+          python3 -I scripts/generate_llms.py --check
+          python3 -I .devcontainer/check.py --pins-only
       - run: cargo fmt --all --check
       - run: python3 scripts/check-release-versions.py
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -67,7 +74,7 @@ jobs:
 
   test:
     name: test
-    timeout-minutes: 10
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -76,11 +83,27 @@ jobs:
         with:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - run: python3 -B tests/spikes/test_launchd_fixture.py -v
       - run: cargo test --workspace --locked
+      - name: Check compact tokenizer ranks against stock encoders
+        shell: bash
+        run: |
+          cargo test --locked -p tokenfold-core --features compact-tokenizers --lib compact_bpe -- --format pretty | tee "$RUNNER_TEMP/compact-tests.log"
+          grep -F '::compact_bpes_match_every_pinned_rank_and_special_id ... ok' "$RUNNER_TEMP/compact-tests.log"
+      - name: Verify opaque WebSocket frames and sanitized connection events
+        run: python3 -I -Werror scripts/qualify-websocket.py --proxy target/debug/tokenfold-proxy
+      - name: Compare stdio and authenticated loopback MCP
+        run: python3 scripts/test_mcp_transports.py target/debug/tokenfold target/debug/tokenfold-proxy
+      - name: Check Grafana selectors against the local proxy
+        run: python3 scripts/test_observability_recipes.py target/debug/tokenfold-proxy
+
+      - name: Exercise opt-in HTML, image, document and worksheet preparation
+        run: &content-tests cargo test --locked -p tokenfold-image -p tokenfold-cli -p tokenfold-core -p tokenfold-adapters --features tokenfold-cli/image-resize,tokenfold-cli/docs,tokenfold-cli/html --lib --bin tokenfold --test prepare_images --test documents --test sdk_prepare --test provider_wire
 
   windows-smoke:
     name: windows-smoke
-    timeout-minutes: 10
+    # A cold workspace and tokenizer run takes ~13 minutes before the opt-in build.
+    timeout-minutes: 20
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
@@ -89,7 +112,297 @@ jobs:
         with:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - run: cargo test -p tokenfold-cli -p tokenfold-proxy --locked
+      - run: python scripts/test_native_installers.py -v
+      - run: cargo test --workspace --locked
+      - name: Pinned tokenizer reference
+        run: cargo test -p tokenfold-core --locked --features hf-tokenizer --test model_tokenizers -j 1
+      - name: Exercise opt-in HTML, image, document and worksheet preparation
+        run: *content-tests
+
+  compact-image:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'compact-image-qualification')
+    permissions:
+      contents: read
+    needs: test
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, arch: amd64, machine: "Advanced Micro Devices X86-64"}
+          - {os: ubuntu-24.04-arm, arch: arm64, machine: AArch64}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check native compact image without publishing
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/public-docker
+          TOKENFOLD_BUILD_METADATA: ${{ runner.temp }}/compact-build.json
+          ARCH: ${{ matrix.arch }}
+          MACHINE: ${{ matrix.machine }}
+          RUST_ALPINE: rust:1.98.1-alpine3.23@sha256:94a43bda4fd9b71fa3a74621c0982a646f83c7d1a3ba52bb4b7ddfd76d4dca93
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          context="$RUNNER_TEMP/image-context"
+          mkdir -p "$context/data"
+          touch "$context/data/.keep"
+          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -v "$context:/out" -w /src \
+            -e "RUSTUP_TOOLCHAIN=1.98.1-$(uname -m)-unknown-linux-musl" \
+            -e CARGO_TARGET_DIR=/tmp/build "$RUST_ALPINE" sh -ec '
+              cargo build --profile compact-container-rehearsal --locked -p tokenfold-core -p tokenfold-cli -p tokenfold-proxy --features tokenfold-core/compact-tokenizers
+              cp /tmp/build/compact-container-rehearsal/tokenfold /tmp/build/compact-container-rehearsal/tokenfold-proxy /out/'
+          sha256sum "$context"/tokenfold*
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          RUNNER_ENVIRONMENT=github-hosted bash scripts/smoke-container.sh "$context" "$ARCH" "$version" "$MACHINE"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Install and verify the same-run npm proxy offline
+        env:
+          TOKENFOLD_TEST_NPM_BIN_DIR: ${{ runner.temp }}/image-context
+        run: node --test scripts/stage-npm-platform-packages.test.mjs
+
+  windows-product-service:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'product-service-qualification')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/windows-product-service.yml
+
+  macos-product-service:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'product-service-qualification')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/macos-product-service.yml
+
+  windows-service-qualification:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'windows-service-qualification')
+    permissions:
+      contents: read
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Require a disposable GitHub-hosted runner
+        run: |
+          if ('${{ runner.environment }}' -ne 'github-hosted') { throw 'Expected a GitHub-hosted runner' }
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: git rev-parse HEAD 'HEAD^{tree}'
+      - run: cargo build --locked --release -p tokenfold-proxy --bin tokenfold-proxy --example tokenfold-supervisor
+      - name: Qualify bounded proxy recovery under the scheduled supervisor
+        env:
+          TOKENFOLD_WINDOWS_SERVICE_FIXTURE: '1'
+        run: |
+          $env:RUNNER_ENVIRONMENT = '${{ runner.environment }}'
+          powershell.exe -NoProfile -NonInteractive -File tests/spikes/windows_service_fixture.ps1 -Proxy target/release/tokenfold-proxy.exe -Supervisor target/release/examples/tokenfold-supervisor.exe
+
+  launchd-fixture-qualification:
+    name: launchd-fixture-qualification (${{ matrix.os }})
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'launchd-fixture-qualification')
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Capture sanitized launchd fixture evidence on disposable GUI runners
+        env:
+          TOKENFOLD_LAUNCHD_FIXTURE: '1'
+        run: |
+          test "${{ runner.environment }}" = github-hosted
+          git rev-parse HEAD 'HEAD^{tree}'
+          python3 -B tests/spikes/test_launchd_fixture.py -v
+          RUNNER_ENVIRONMENT=github-hosted python3 -I tests/spikes/launchd_fixture.py
+
+      - name: Qualify launchd proxy recovery on a disposable GUI runner
+        if: github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'launchd-proxy-qualification')
+        timeout-minutes: 15
+        env:
+          TOKENFOLD_LAUNCHD_FIXTURE: '1'
+          TOKENFOLD_LAUNCHD_PROXY: '1'
+        run: |
+          test "${{ runner.environment }}" = github-hosted
+          cargo build --locked --release -p tokenfold-proxy
+          RUNNER_ENVIRONMENT=github-hosted python3 -I tests/spikes/launchd_fixture.py
+
+  raw-transport-qualification:
+    name: raw-transport-qualification (${{ matrix.os }})
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'raw-transport-qualification')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Require all native refusals, dashboard guards and SDK close cases
+        run: |
+          git rev-parse HEAD 'HEAD^{tree}'
+          python -I scripts/qualify-transport.py
+      - name: Verify native WebSocket relay
+        run: python -I -Werror scripts/qualify-websocket.py --proxy target/debug/tokenfold-proxy${{ runner.os == 'Windows' && '.exe' || '' }}
+
+  windows-release-transport:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'raw-transport-qualification')
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Exercise the optimized distribution proxy, not the test-feature binary
+        shell: pwsh
+        run: |
+          git rev-parse HEAD 'HEAD^{tree}'
+          $target = 'x86_64-pc-windows-msvc'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'transport-release'
+          $messages = cargo test --release --locked --target $target -p tokenfold-proxy --test proxy --no-run --message-format=json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tests = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'proxy' -and 'test' -in $_.target.kind -and $_.executable
+          })
+          if ($tests.Count -ne 1) { throw 'Expected one proxy integration harness' }
+          $harness = $tests[0].executable
+          # Cargo embeds the top-level executable path. Build the shipping pair LAST.
+          cargo build --release --locked --target $target -p tokenfold-cli -p tokenfold-proxy
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $proxy = Join-Path $env:CARGO_TARGET_DIR "$target/release/tokenfold-proxy.exe"
+          $digest = (Get-FileHash $proxy).Hash
+          Write-Host "Proxy SHA256 $digest; harness SHA256 $((Get-FileHash $harness).Hash)"
+          python -I scripts/qualify-transport.py --release "$harness" "$proxy"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -Werror scripts/qualify-websocket.py --proxy "$proxy"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-FileHash $proxy).Hash -ne $digest) { throw 'Distribution proxy changed during qualification' }
+
+  transform-latency:
+    name: transform-latency
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Require positive compression and exact counts on every mode fixture
+        run: |
+          git rev-parse HEAD 'HEAD^{tree}'
+          cargo bench --locked -p tokenfold-core --bench compression_bench -- --transforms
+
+  core-latency-diagnostics:
+    name: core-latency-diagnostics (advisory)
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'core-latency-diagnostics')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: C7 Core deadline diagnostic (3 warm samples per layout)
+        id: deadline_probe
+        shell: bash
+        run: |
+          printf '%s\n' '### Advisory Core latency diagnostics' \
+            'Shared runner: C7 has three warm samples per layout (12 total); C13 has nine warm no-write samples (reported p95 is the sample maximum).' \
+            'The separate C13 durable probe includes on-disk publication and verifies retrieval; no probe qualifies population p95 or GA.' \
+            '' 'C7 samples exceeding the diagnostic ceiling:' >> "$GITHUB_STEP_SUMMARY"
+          probe="$(cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --deadline-probe)"
+          printf '%s\n' "$probe"
+          if ! jq -es 'length == 1 and (.[0] |
+            .deadline_ms == 25 and .ceiling_ms == 27.5 and
+            (.ceiling_ms as $limit | .cases | type == "array" and
+              (map(.layout) | sort) ==
+                ["large_compact", "large_pretty", "large_pretty_redaction", "small_pretty"] and
+              all(.[]; .samples | type == "array" and length == 3 and
+                all(.[]; (.elapsed_ms | type == "number" and . >= 0) and
+                  (.within_tolerance | type) == "boolean" and
+                  .within_tolerance == (.elapsed_ms <= $limit)))))' <<< "$probe" >/dev/null; then
+            echo '::error::Invalid or incomplete C7 deadline probe report; no timing verdict.'
+            exit 1
+          fi
+          jq -er '.ceiling_ms as $limit | .cases[] |
+            "- \(.layout): \([.samples[] | select(.within_tolerance == false)] | length) of \(.samples | length) above \($limit) ms"' \
+            <<< "$probe" >> "$GITHUB_STEP_SUMMARY"
+          misses="$(jq -er '[.cases[].samples[] | select(.within_tolerance == false)] | length' <<< "$probe")"
+          if (( misses > 0 )); then
+            echo "::warning::C7 had $misses samples above the deadline diagnostic ceiling. See the job summary."
+          fi
+      - name: C13 Core reversible preview (no store writes)
+        if: ${{ !cancelled() && (steps.deadline_probe.outcome == 'success' || steps.deadline_probe.outcome == 'failure') }}
+        run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c13-preview
+      - name: C13 Core durable publication and exact retrieval (5 warm samples)
+        if: ${{ !cancelled() && (steps.deadline_probe.outcome == 'success' || steps.deadline_probe.outcome == 'failure') }}
+        run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c13-durable 5
+      - name: C10 exact 2 MB JSON diagnostic (21 warm samples)
+        if: ${{ !cancelled() && (steps.deadline_probe.outcome == 'success' || steps.deadline_probe.outcome == 'failure') }}
+        run: |
+          printf '%s\n' '' 'C10: seed 42, 21 warm samples; exact output and counts, p95 latency, and peak live allocation including input (not RSS).' \
+            'This shared-runner candidate sample does not qualify RC or GA.' >> "$GITHUB_STEP_SUMMARY"
+          cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c10 42
+      - name: C1 detector p95 on seven 1 MB layouts (40 warm samples each)
+        if: ${{ !cancelled() && (steps.deadline_probe.outcome == 'success' || steps.deadline_probe.outcome == 'failure') }}
+        run: cargo bench --locked -j 1 -p tokenfold-core --bench detector_bench
 
   sdk-artifacts:
     uses: ./.github/workflows/sdk-artifacts.yml
@@ -106,6 +419,42 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked -p tokenfold-cli -p tokenfold-proxy
+      - run: python3 scripts/check_readme_metrics.py target/release/tokenfold
+      - name: Verify offline CLI and proxy destinations before uploading
+        run: |
+          set -euo pipefail
+          if ! command -v strace; then
+            sudo -n apt-get update
+            sudo -n apt-get install -y --no-install-recommends strace
+          fi
+          # Extract only the linter. Do not install or start the Prometheus service.
+          stage=$(mktemp -d "$RUNNER_TEMP/promtool.XXXXXXXX")
+          curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 --retry 2 \
+            https://security.ubuntu.com/ubuntu/pool/universe/p/prometheus/prometheus_2.45.3+ds-2ubuntu0.3_amd64.deb -o "$stage/prometheus.deb"
+          echo "299dda2866a1efa3a085ac19938528eb918a66c74ccc8025ffc59a753f78d8d3  $stage/prometheus.deb" | sha256sum -c -
+          dpkg-deb --fsys-tarfile "$stage/prometheus.deb" | tar -x -C "$stage" ./usr/bin/promtool
+          sudo -n unshare --net -- bash -euc '
+            ip link set dev lo up
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
+              env -i PATH=/usr/bin:/bin timeout 60 python3 -I scripts/test_offline_routes.py \
+              target/release/tokenfold target/release/tokenfold-proxy "$3"
+          ' _ "$(id -u)" "$(id -g)" "$stage/usr/bin/promtool"
+      - name: Paired loopback route latency and process RSS
+        if: >-
+          github.event_name == 'push' ||
+          (github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(github.event.pull_request.labels.*.name, 'raw-transport-qualification'))
+        run: |
+          git rev-parse HEAD 'HEAD^{tree}'
+          sha256sum target/release/tokenfold-proxy | tee "$RUNNER_TEMP/route-proxy.sha256"
+          sudo -n unshare --net -- bash -euc '
+            ip link set dev lo up
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
+              env -i PATH=/usr/bin:/bin timeout 120 python3 -B eval/research/measure_proxy_compression_cap.py \
+              target/release/tokenfold-proxy --route-matrix --samples 21
+          ' _ "$(id -u)" "$(id -g)"
+          sha256sum -c "$RUNNER_TEMP/route-proxy.sha256"
       - uses: actions/upload-artifact@v7
         with:
           name: linux-binaries
@@ -114,6 +463,163 @@ jobs:
             target/release/tokenfold-proxy
           if-no-files-found: error
           retention-days: 1
+
+  named-client-loopback:
+    name: named-client-loopback
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'named-client-loopback')
+    needs: linux-binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-binaries
+          path: target/release
+      - name: Qualify pinned stock launchers against the same-run candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          stage=$(mktemp -d "$RUNNER_TEMP/named-client.XXXXXXXX")
+          chmod 0755 "$stage"
+          mkdir -p "$stage/codex" "$stage/tokenfold" "$stage/tests/spikes" "$stage/tests/fixtures/agent-replay"
+          install -m 0755 target/release/{tokenfold,tokenfold-proxy} "$stage/tokenfold/"
+          install -m 0644 tests/spikes/{claude_compaction_loopback,claude_stream_loopback,codex_http_fallback,opencode_loopback,gemini_loopback,service_restart}.py "$stage/tests/spikes/"
+          install -m 0644 tests/fixtures/agent-replay/claude-compaction.json "$stage/tests/fixtures/agent-replay/"
+          printf 'Candidate checkout: %s\n' "$(git rev-parse HEAD)"
+          sha256sum "$stage/tokenfold/"{tokenfold,tokenfold-proxy}
+
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            'https://downloads.claude.ai/claude-code-releases/2.1.178/linux-x64/claude' -o "$stage/claude"
+          mkdir "$stage/cloud"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            'https://downloads.claude.ai/claude-code-releases/2.1.337/linux-x64/claude' -o "$stage/cloud/claude"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            'https://github.com/openai/codex/releases/download/rust-v0.147.0/codex-package-x86_64-unknown-linux-musl.tar.gz' -o "$stage/codex.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            'https://registry.npmjs.org/opencode-linux-x64/-/opencode-linux-x64-1.19.6.tgz' -o "$stage/opencode.tgz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            'https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.73.0.tgz' -o "$stage/gemini.tgz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            'https://registry.npmjs.org/node-linux-x64/-/node-linux-x64-22.22.0.tgz' -o "$stage/node.tgz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            'https://registry.npmjs.org/@qwen-code/qwen-code/-/qwen-code-0.29.10.tgz' -o "$stage/qwen.tgz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            'https://registry.npmjs.org/@kilocode/cli-linux-x64/-/cli-linux-x64-7.8.40.tgz' -o "$stage/kilo.tgz"
+          # Claude manifest, Codex release asset and npm tarballs (checked against dist.integrity).
+          (
+            cd "$stage"
+            sha256sum -c <<'CHECKSUMS'
+          e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282  cloud/claude
+          17ed1a983a49404c4673de286419a8fd6617c92440a2e0f789bcc413a3b14de1  claude
+          bd758d53d56e41dc65e045f4589df79a038ed197a011adcb52a258e6ad64cfda  codex.tar.gz
+          378f7ba827c63e61390e35b9b26336c56b202bfe71a531cd10b488da771321ff  opencode.tgz
+          e0353318f007d18db3f66033f24d918e0b106ee1b19b904388117cfab06194d0  gemini.tgz
+          20140179e54769a6173e33cb5b93f633d72affd5b5b58764e1f4450d9cfa06a7  node.tgz
+          4d8f7905dd92c0de1a87e45302de02422dc2c2f8f511f434718ddee8cd30b890  qwen.tgz
+          2f2237fac75e48e61fb0de99bc7ebf3bdb74a8005e9b005473c480a4f68a2cc9  kilo.tgz
+          CHECKSUMS
+          )
+          mkdir "$stage/google" "$stage/qwen-cli"
+          tar -xzf "$stage/qwen.tgz" --no-same-owner --no-same-permissions -C "$stage/qwen-cli"
+          ln -s qwen-cli/package/cli-entry.js "$stage/qwen"
+          tar -xOzf "$stage/kilo.tgz" package/bin/kilo > "$stage/kilo"
+          chmod 0755 "$stage/qwen" "$stage/kilo"
+          tar -xzf "$stage/gemini.tgz" --no-same-owner --no-same-permissions -C "$stage/google" package/bundle package/package.json
+          tar -xOzf "$stage/node.tgz" package/bin/node > "$stage/google/node"
+          ln -s package/bundle/gemini.js "$stage/google/gemini"
+          chmod 0755 "$stage/google/"{node,gemini}
+          tar -xOzf "$stage/opencode.tgz" package/bin/opencode > "$stage/opencode"
+          chmod 0755 "$stage/cloud/claude" "$stage/claude" "$stage/opencode"
+          tar -xzf "$stage/codex.tar.gz" --no-same-owner --no-same-permissions -C "$stage/codex"
+          test -x "$stage/codex/bin/codex"
+
+          # The clients run only after the new namespace is verified. Hide host runtime sockets
+          # in /run and /tmp, and make the staged binaries and fixtures read-only in the probe.
+          sudo -n unshare --net --mount --propagation private -- bash -euo pipefail -c '
+            ip link set lo up
+            ip -j link show | jq -e '\''map(.ifname) == ["lo"]'\''
+            ipv4=$(ip -4 route show default)
+            ipv6=$(ip -6 route show default)
+            test -z "$ipv4$ipv6"
+            mount -t tmpfs -o nosuid,nodev,noexec,mode=0755 tmpfs /run
+            mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs /tmp
+            mkdir /tmp/fixture
+            mount --bind "$1" /tmp/fixture
+            mount -o remount,bind,ro,nosuid,nodev /tmp/fixture
+            install -d -o nobody -g nogroup -m 0700 /tmp/home
+            cd /tmp/fixture
+            exec setpriv --reuid=nobody --regid=nogroup --clear-groups \
+              --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
+              env -i PATH=/usr/bin:/bin HOME=/tmp/home TMPDIR=/tmp bash -eus
+          ' _ "$stage" <<'PROBES'
+          {
+            test "$(id -u)" != 0
+            test "$(./codex/bin/codex --version)" = 'codex-cli 0.147.0'
+            python3 -B tests/spikes/claude_compaction_loopback.py \
+              --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold"
+            python3 -B tests/spikes/codex_http_fallback.py \
+              --codex "$PWD/codex/bin/codex" --tokenfold "$PWD/tokenfold/tokenfold" --launcher
+            python3 -B tests/spikes/codex_http_fallback.py \
+              --codex "$PWD/codex/bin/codex" --tokenfold "$PWD/tokenfold/tokenfold" --launcher --mcp
+            python3 -B tests/spikes/codex_http_fallback.py \
+              --codex "$PWD/codex/bin/codex" --tokenfold "$PWD/tokenfold/tokenfold" --codex-chatgpt
+            (
+              export NO_COLOR=1 PATH="$PWD/tokenfold:$PWD/google:$PWD:$PATH"
+              export TOKENFOLD_DATA_DIR="$HOME/data" TOKENFOLD_CONFIG_DIR="$HOME/config" TOKENFOLD_ANALYTICS_ENABLED=false
+              export OPENCODE_DISABLE_MODELS_FETCH=true OPENCODE_DISABLE_AUTOUPDATE=true OPENCODE_DISABLE_DEFAULT_PLUGINS=true
+              export GEMINI_CLI_TRUST_WORKSPACE=true GEMINI_TELEMETRY_ENABLED=false
+              mkdir "$HOME/mcp-project"
+              cd "$HOME/mcp-project"
+              git init -q
+              for host in gemini opencode kilo qwen; do
+                tokenfold init --agent "$host" --mcp
+              done
+              gemini_status=$(timeout 40s gemini mcp list 2>&1)
+              opencode_status=$(timeout 40s opencode mcp list 2>&1)
+              grep -F 'tokenfold mcp serve (stdio) - Connected' <<< "$gemini_status"
+              sed -E 's/\x1b\[[0-9;]*m//g' <<< "$opencode_status" | grep -F 'tokenfold connected'
+              kilo_status=$(timeout 40s kilo mcp list 2>&1)
+              qwen_status=$(timeout 40s qwen mcp list 2>&1)
+              sed -E 's/\x1b\[[0-9;]*m//g' <<< "$kilo_status" | grep -F 'tokenfold connected'
+              grep -F 'tokenfold mcp serve (stdio) - Pending approval' <<< "$qwen_status"
+              tokenfold uninit --all
+              test ! -e .kilo/kilo.jsonc
+              test ! -e .qwen/settings.json
+              test ! -e .gemini/settings.json
+              test ! -e .opencode/opencode.json
+            )
+            python3 -B tests/spikes/gemini_loopback.py \
+              --gemini "$PWD/google/gemini" --tokenfold "$PWD/tokenfold/tokenfold"
+            python3 -B tests/spikes/opencode_loopback.py \
+              --opencode "$PWD/opencode" --tokenfold "$PWD/tokenfold/tokenfold"
+            for backend in foundry vertex; do
+              python3 -B tests/spikes/claude_stream_loopback.py \
+                --claude "$PWD/cloud/claude" --tokenfold "$PWD/tokenfold/tokenfold" --seconds 1 --backend "$backend"
+            done
+            python3 -B tests/spikes/claude_stream_loopback.py \
+              --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold" --seconds 1 --mcp
+            python3 -B tests/spikes/claude_stream_loopback.py \
+              --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold" --seconds 1 --project-settings
+            python3 -B tests/spikes/claude_stream_loopback.py \
+              --claude "$PWD/claude" --tokenfold "$PWD/tokenfold/tokenfold" --seconds 602
+          } </dev/null
+          PROBES
+
+          # A separate transient scope owns the disposable systemd user manager.
+          sudo -n systemd-run --quiet --wait --pipe --collect \
+            --property=Delegate=yes --property=RuntimeMaxSec=125 \
+            /usr/bin/unshare --mount --net --pid --fork --mount-proc --propagation private \
+            -- /bin/bash "$PWD/tests/spikes/systemd_loopback.sh" "$stage" \
+            "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/mnt)" </dev/null
 
   node-api:
     name: node-api (Node ${{ matrix.node }})
@@ -175,11 +681,15 @@ jobs:
 
   golden-cross-platform:
     name: golden-cross-platform
-    timeout-minutes: 10
+    # Intel can still be running feature-enabled SDK tests after 25 minutes on a cold build.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 35 || matrix.os == 'macos-15' && 15 || 10 }}
     strategy:
+      fail-fast: false
       matrix:
         os: [macos-15, macos-15-intel, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_TEST_DEBUG: ${{ startsWith(matrix.os, 'macos-') && 'line-tables-only' || 'full' }}
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -188,6 +698,15 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --locked -- golden
+        if: runner.os == 'Linux'
+      - name: Workspace tests including golden cases
+        if: runner.os == 'macOS'
+        run: cargo test --workspace --locked
+      - name: Pinned tokenizer reference
+        run: cargo test -p tokenfold-core --locked --features hf-tokenizer --test model_tokenizers -j 1
+      - name: Exercise opt-in HTML, image, document and worksheet preparation
+        if: runner.os == 'macOS'
+        run: *content-tests
 
   # Exercises the release SBOM step on every PR without publishing anything.
   sbom-smoke:
@@ -197,7 +716,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install cargo-cyclonedx --locked
+      - run: python3 scripts/test_native_installers.py -v
+      - run: python3 -B -m unittest discover -s scripts -p 'test_*container*.py'
+      - run: python3 scripts/test_stage_release_assets.py
+      - run: python3 -I scripts/test_stage_python_distributions.py
+      - run: python3 scripts/test_bundle_release_sboms.py
+      - run: python3 scripts/test_native_addon_handoff.py
+      - run: cargo install cargo-cyclonedx --version 0.5.9 --locked
       - run: bash scripts/sbom-per-target.sh
 
   # CI gate policy: blocking on pull requests and on push to main.
@@ -216,6 +741,7 @@ jobs:
       - uses: taiki-e/install-action@cargo-deny
       - run: cargo audit
       - run: cargo deny check advisories bans licenses sources
+      - run: bash scripts/check-sdk-dependency-boundary.sh
       # This repo publishes to crates.io, PyPI, npm and GitHub Releases, so a
       # leaked token is a four-registry problem. Scans full history, not just
       # the diff, and is blocking on push to main like the rest of this job.
@@ -226,8 +752,7 @@ jobs:
           GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false
           GITLEAKS_ENABLE_SUMMARY: true
 
-  # CI gate policy: advisory on merge (gross-regression check only; bench-regression on a
-  # dedicated runner is the release-blocking gate — see release.yml).
+  # Shared-runner timings are advisory and collected only on pushes to main.
   bench-smoke:
     name: bench-smoke
     timeout-minutes: 10
@@ -242,6 +767,23 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo bench --workspace --locked
+      - name: Verify seeded exact counters, savings and allocation evidence
+        if: ${{ !cancelled() }}
+        run: |
+          python3 benchmarks/check_seeded.py
+          python3 benchmarks/run --seed 42
+      - name: C10 exact 2 MB JSON qualification
+        if: ${{ !cancelled() }}
+        run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c10 42
+      - name: C24 exact 10k prose planner
+        if: ${{ !cancelled() }}
+        run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c24
+      - name: C13 exact 1,000-row JSON preview
+        if: ${{ !cancelled() }}
+        run: cargo bench --locked -j 1 -p tokenfold-core --bench compression_bench -- --c13-preview
+      - name: C16 exact 1,000-hit reversible search planner
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --profile bench -j 1 -p tokenfold-core --lib search_selection_latency_for_thousand_hits -- --ignored --nocapture
 
   # CI gate policy: advisory on merge; deterministic-bootstrap scorer (no live LLM judge
   # / API key needed yet — see eval/tasks/FIXTURES.md), so this can safely run on every PR too.
@@ -283,6 +825,8 @@ jobs:
       - run: python eval/test_baseline_fixture_contract.py
       - run: python eval/test_baseline_cli.py
       - run: python eval/test_paired_runner.py
+      - run: python eval/research/test_agent_replay_scorecard.py
+      - run: python eval/research/test_cache_share_scorecard.py
       - run: python eval/test_audit_quality_sample.py
       - run: python eval/run_baselines.py --gate
       - run: python eval/audit_quality_sample.py --check

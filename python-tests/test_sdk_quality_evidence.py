@@ -45,9 +45,9 @@ def test_quality_pins_and_visible_readme_claims():
     assert digest(corpus) == pins["corpus_canonical_json_sha256"] == report["corpus_canonical_json_sha256"]
     assert report["model"] == pins["model"] == corpus["protocol"]["request_template"]["model"]
     assert not pins["qualification"] and not report["qualification"]
-    text = (ROOT / "README.md").read_text()
+    text = (ROOT / "docs/benchmarks/history.md").read_text()
     assert "Exact recovery did not guarantee correct model answers" in text
-    assert "45.6-63.9% on two fixtures, lossless" in text
+    assert "63.9% on the API response, lossless" in text
     assert "without a versioned source" in text
     assert "| Original folded JSON vs. compact JSON | 4 x 2 | 8/8 | **6/8** | 24,496 -> 16,600 (**32.2% fewer**) |" in text
     assert "| Column-only folded JSON (values inline) vs. compact JSON | 4 x 2 | 8/8 | **8/8** | 24,496 -> 17,784 (**27.4% fewer**) |" in text
@@ -112,8 +112,8 @@ def test_quality_totals_retain_losses_cached_tokens_and_failed_probe():
 
 
 def test_frozen_sdk_payloads_recount_recover_and_preserve_group_boundaries():
-    from tokenfold import EncodingCounter, RenderedRequest
-    from tokenfold.lowlevel import decode
+    from tokenfold._legacy import EncodingCounter, RenderedRequest
+    from tokenfold._legacy_lowlevel import decode
     _, _, corpus = evidence()
     counter = EncodingCounter()
     positions = []

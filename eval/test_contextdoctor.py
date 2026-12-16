@@ -423,6 +423,22 @@ class Reporting(Contracts):
         self.assertIn("not_held_out", r["claim_blockers"])
         self.assertFalse(r["quality_gate"])
 
+    def test_identity_arm_cannot_be_reported_as_applied_or_changed(self):
+        changed = digest("changed control")
+        for arm, disposition, output in (("baseline", "applied", changed), ("baseline", "refused", changed),
+                                         ("candidate", "applied", H)):
+            with self.subTest(arm=arm, disposition=disposition):
+                m, ep, ev = save_case(self.root, [(True, True)] * 2)
+                m["arms"][arm]["transformation"] = "identity"
+                for item in ep:
+                    if item["arm"] == arm:
+                        item["treatment"].update(disposition=disposition, output_hash=output)
+                rebind(self.root, m, ep, ev)
+                report = self.report()
+                self.assertEqual(report["verdict"], "invalid")
+                self.assertEqual(report["paired"]["count"], 0)
+                self.assertIn("identity_treatment_mismatch", report["claim_blockers"])
+
     def test_supplied_output_and_verifier_evidence_artifacts_are_integrity_checked(self):
         m, ep, ev = save_case(self.root, [(True, True)] * 2)
         m["bindings"]["artifacts"][H] = "output.txt"
@@ -458,6 +474,100 @@ class Reporting(Contracts):
         r = self.report()
         self.assertFalse(r["quality_gate"])
         self.assertIn("quality_uncertainty_crosses_boundary", r["claim_blockers"])
+
+    def test_applied_native_claim_requires_lossless_compression_receipt(self):
+        valid = {"schema_version": "2.2", "status": "compressed", "fidelity": "lossless", "percent": 31.5}
+        for receipt in (None, b"", b"{}", encode({**valid, "status": "passthrough"}),
+                        encode({**valid, "fidelity": None}), encode({**valid, "fidelity": "lossy"}),
+                        encode({**valid, "bypass": {}}), encode({**valid, "pruning": {"removed": 1}}),
+                        encode({**valid, "retrieval": {"count": 1}}), encode(valid)):
+            with self.subTest(receipt=receipt):
+                m, ep, ev = save_case(self.root, [(True, True)])
+                m["analysis"]["mode"] = "claim"
+                m["arms"]["candidate"]["transformation"] = "tokenfold"
+                if receipt is not None:
+                    (self.root / "transform.json").write_bytes(receipt)
+                    m["bindings"]["artifacts"][digest(receipt)] = "transform.json"
+                    ep[1]["treatment"]["receipt_hash"] = digest(receipt)
+                rebind(self.root, m, ep, ev)
+                self.assertEqual("unverified_native_treatment" in self.report()["claim_blockers"],
+                                 receipt != encode(valid))
+
+    def test_quality_gate_requires_qualifying_evidence_even_when_bounds_pass(self):
+        # Fabricated evidence and permissive bounds exercise the gate, not model quality.
+        for blocker in ("not_held_out", "diagnostic_only", "inadequate_sample", "duplicate_task_inputs", "no_applied_treatment",
+                        "unknown_exposure", "missing_or_mismatched_operation_reference",
+                        "unfinished_operations", "missing_category_operations", "incomplete_cost_evidence",
+                        "missing_method_review_evidence", "empty_method_review_evidence"):
+            with self.subTest(blocker=blocker):
+                m, ep, ev = save_case(self.root, [(True, True)] * 8)
+                if blocker != "not_held_out":
+                    for task in m["tasks"]:
+                        task["provenance"]["class"] = "held_out"
+                prompts = {task["id"]: digest(task["id"]) for task in m["tasks"]}
+                if blocker == "duplicate_task_inputs":
+                    prompts["t7"] = prompts["t6"]
+                for task in m["tasks"]:
+                    task["prompt_hash"] = prompts[task["id"]]
+                for e in ep:
+                    e["prompt_hash"] = prompts[e["task_id"]]
+                a = m["analysis"]
+                a.update(mode="diagnostic" if blocker == "diagnostic_only" else "claim",
+                         min_tasks=9 if blocker == "inadequate_sample" else 8,
+                         method="task_hoeffding_bonferroni", confidence="0.75",
+                         noninferiority_margin="0.9", regression_ceiling="0.9")
+                if blocker == "no_applied_treatment":
+                    for e in ep:
+                        e["treatment"].update(disposition="no_op", output_hash=H)
+                elif blocker == "unknown_exposure":
+                    ep[1]["treatment"]["disposition"] = "unknown"
+                elif blocker == "missing_or_mismatched_operation_reference":
+                    ep[0]["operation_ids"].append("unrecorded-operation")
+                elif blocker == "unfinished_operations":
+                    ev.pop()  # Leave the last dispatch without a terminal event.
+                elif blocker == "missing_category_operations":
+                    ep[-1]["operation_ids"].clear()
+                    del ev[-2:]  # The last episode has no recorded model operation.
+                elif blocker == "incomplete_cost_evidence":
+                    ev[-1]["cost"] = ev[-2]["cost"].copy()
+                evidence = b"" if blocker == "empty_method_review_evidence" else b"synthetic method review evidence"
+                if blocker != "missing_method_review_evidence":
+                    (self.root / "method.txt").write_bytes(evidence)
+                    m["bindings"]["artifacts"][digest(evidence)] = "method.txt"
+                review = encode({"schema_version": "1.0", "kind": "contextdoctor.method_review",
+                                 "analysis_hash": cd.canonical_digest({k: v for k, v in a.items() if k != "review_hash"}),
+                                 "method": a["method"], "independent": True, "approved": True,
+                                 "reviewer": "synthetic-test-reviewer", "evidence_hash": digest(evidence)})
+                (self.root / "review.json").write_bytes(review)
+                a["review_hash"] = digest(review)
+                m["bindings"]["artifacts"][a["review_hash"]] = "review.json"
+                rebind(self.root, m, ep, ev)
+                report = self.report()
+                expected = "missing_method_review_evidence" if not evidence else blocker
+                self.assertIn(expected, report["claim_blockers"])
+                if blocker == "duplicate_task_inputs":
+                    self.assertIsNone(report["quality_bounds"])
+                else:
+                    self.assertIsNotNone(report["quality_bounds"])
+                    self.assertNotIn("quality_uncertainty_crosses_boundary", report["claim_blockers"])
+                self.assertFalse(report["economics_gate"])
+                self.assertEqual(report["quality_gate"], blocker == "incomplete_cost_evidence")
+                if blocker == "incomplete_cost_evidence":
+                    self.assertIn(digest(evidence), report["input_hashes"]["artifacts"])
+                    m["arms"]["candidate"]["transformation"] = "tokenfold"
+                    rebind(self.root, m, ep, ev)
+                    self.assertFalse(self.report()["quality_gate"])
+                    receipt = encode({"schema_version": "2.2", "status": "compressed", "fidelity": "lossless"})
+                    (self.root / "native.json").write_bytes(receipt)
+                    m["bindings"]["artifacts"][digest(receipt)] = "native.json"
+                    for episode in ep:
+                        if episode["arm"] == "candidate":
+                            episode["treatment"]["receipt_hash"] = digest(receipt)
+                    rebind(self.root, m, ep, ev)
+                    self.assertTrue(self.report()["quality_gate"])
+                    (self.root / "method.txt").write_bytes(b"changed")
+                    with self.assertRaisesRegex(ValueError, "artifact digest mismatch"):
+                        self.report()
 
 
 class GoldenFixtures(unittest.TestCase):
@@ -501,6 +611,39 @@ class Examples(unittest.TestCase):
 
 
 class Legacy(Contracts):
+    def test_legacy_schedule_requires_every_mapped_arm_exactly_once(self):
+        m = manifest(count=1, trials=2)
+        for i, cell in enumerate(m["schedule"]):
+            cell["trial_id"] = f"s{i}-a1"
+        m["content_hash"] = cd.canonical_digest(m)
+        rows = [{"schema_version": "1.0", "run_id": "synthetic", "task_id": "t0",
+                 "environment_snapshot": H, "arm": arm, "model": "synthetic-model",
+                 "policy_revision": H, "seed": seed, "attempt": 1,
+                 "outcome": "success", "evidence": ["synthetic"]}
+                for seed in range(2) for arm in ("raw", "candidate")]
+        path = self.root / "legacy.jsonl"
+        for records, gaps in [
+            (rows, set()),
+            (rows[:2], {"legacy_schedule_incomplete"}),
+            (rows[:3], {"legacy_schedule_incomplete"}),
+            (rows + [rows[0]], {"legacy_duplicate_arm"}),
+            (rows + [dict(rows[0], outcome="unknown")], {"legacy_duplicate_arm", "legacy_outcome_unresolved"}),
+            (rows[:3] + [dict(rows[3], outcome="invalid", invalid_reason="timeout")],
+             {"legacy_outcome_unresolved"}),
+            (rows[:2] * 2, {"legacy_schedule_incomplete", "legacy_duplicate_arm"}),
+            (rows[:3] + [dict(rows[3], outcome="unknown")], {"legacy_outcome_unresolved"}),
+            (rows[:3] + [dict(rows[3], policy_revision=None)],
+             {"legacy_identity_unmapped", "legacy_schedule_incomplete"}),
+        ]:
+            with self.subTest(gaps=gaps, count=len(records)):
+                path.write_text("".join(json.dumps(r) + "\n" for r in records))
+                report = cd.import_legacy(m, path)
+                self.assertEqual(report["records_retained"], len(records))
+                self.assertTrue(report["diagnostic_only"])
+                self.assertEqual(set(report["claim_blockers"]),
+                                 gaps | {"legacy_verification_and_ledger_missing"})
+
+
     def test_legacy_scientific_numeric_cost_is_retained_exactly(self):
         m, _, _ = save_case(self.root)
         record = {"schema_version": "1.0", "run_id": "old", "task_id": "t0",

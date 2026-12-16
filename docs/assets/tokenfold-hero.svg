@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 432" width="1200" height="432" role="img" aria-labelledby="title desc">
+  <title id="title">Tokenfold - More room to code. Less context wasted.</title>
+  <desc id="desc">A sheet of lines folds into a compact teal ribbon. Local context compression for coding agents and applications.</desc>
+  <defs>
+    <linearGradient id="night" x2="1" y2=".35"><stop stop-color="#091325"/><stop offset="1" stop-color="#102c3a"/></linearGradient>
+    <linearGradient id="paper" x1="0" y1=".1" x2="1" y2=".7"><stop stop-color="#c2fff0"/><stop offset="1" stop-color="#40ebc6"/></linearGradient>
+    <linearGradient id="fold" x1="0" y1="0" x2=".85" y2="1"><stop stop-color="#078578"/><stop offset="1" stop-color="#68ffda"/></linearGradient>
+    <linearGradient id="back" x1="0" y1=".2" x2="1" y2=".5"><stop stop-color="#143e55"/><stop offset="1" stop-color="#089a91"/></linearGradient>
+    <pattern id="grid" width="26" height="26" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.1" fill="#62959b" opacity=".38"/></pattern>
+    <pattern id="rules" width="40" height="13" patternUnits="userSpaceOnUse"><path d="M0 1H40" stroke="#134347" opacity=".22" stroke-width="2"/></pattern>
+  </defs>
+  <rect width="1200" height="432" rx="26" fill="url(#night)"/>
+  <rect x="650" y="22" width="525" height="388" fill="url(#grid)"/>
+  <g fill="none" stroke="#6badaf" opacity=".36">
+    <circle cx="930" cy="216" r="183"/><circle cx="930" cy="216" r="155" stroke-dasharray="3 8"/>
+    <path d="M699 216H1161M930 16V416M753 39L1107 393M753 393L1107 39" stroke-dasharray="4 9"/>
+  </g>
+  <g transform="translate(757 77) skewX(-12)">
+    <path d="M38 0H372L301 80H-33Z" fill="url(#paper)"/>
+    <path d="M38 0H187L116 80H-33Z" fill="url(#rules)"/>
+    <path d="M-33 80H301L371 159H37Z" fill="url(#back)"/>
+    <path d="M-33 80H301L278 106Z" fill="#062f3d" opacity=".58"/>
+    <path d="M187 0H372L208 185H23Z" fill="url(#fold)"/>
+    <path d="M187 0H372L301 80H116Z" fill="url(#paper)"/>
+    <path d="M23 185H208L371 159H46Z" fill="#075b61"/>
+    <path d="M23 185H208L293 281H108Z" fill="url(#back)"/>
+    <path d="M371 159L263 281H78L186 159Z" fill="url(#paper)"/>
+    <path d="M186 159H371L348 185H163Z" fill="#fff" opacity=".22"/>
+    <path d="M133 219H318M121 233H306M109 247H294" stroke="#098775" opacity=".38" stroke-width="3"/>
+  </g>
+  <g font-family="Arial, Helvetica, sans-serif">
+    <g transform="translate(60 56)">
+      <path fill="#65f7d2" d="M8 0H42L34 10H0ZM12 13H34L26 23H4ZM14 26H27L19 36H6Z"/>
+      <text x="54" y="29" font-size="34" font-weight="700" letter-spacing="-1" fill="#f5fafb">Tokenfold</text>
+    </g>
+    <g font-weight="700" font-size="66" letter-spacing="-3">
+      <text x="57" y="197" fill="#f7fafc">More room to code.</text>
+      <text x="57" y="277" fill="#75f5d6">Less context wasted.</text>
+    </g>
+    <text x="61" y="357" font-size="26" fill="#c6d8e7">Local context compression for coding agents and apps.</text>
+  </g>
+</svg>

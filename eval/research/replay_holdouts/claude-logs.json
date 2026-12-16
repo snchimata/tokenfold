@@ -1,0 +1,109 @@
+{
+  "agent": "Claude Messages synthetic holdout",
+  "route": "/v1/messages",
+  "history_key": "messages",
+  "envelope": {
+    "model": "claude-sonnet-4-6",
+    "max_tokens": 4096,
+    "tools": [
+      {
+        "name": "fixture_build_log",
+        "description": "Return authored build diagnostics.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "stage": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "stage"
+          ]
+        }
+      }
+    ],
+    "system": [
+      {
+        "type": "text",
+        "text": "Fictional build only. Keep the failed stage exact.",
+        "cache_control": {
+          "type": "ephemeral",
+          "ttl": "1h"
+        }
+      }
+    ]
+  },
+  "appended": [
+    [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Check which diagnostics differ between these phases."
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_synthetic_parse",
+            "name": "fixture_build_log",
+            "input": {
+              "stage": "parse"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_synthetic_parse",
+            "content": [
+              {
+                "type": "text",
+                "text": "INFO parser check 001 passed\nINFO parser check 002 passed\nINFO parser check 003 passed\nINFO parser check 004 passed\nINFO parser check 005 passed\nINFO parser check 006 passed\nINFO parser check 007 passed\nINFO parser check 008 passed\nINFO parser check 009 passed\nINFO parser check 010 passed\nINFO parser check 011 passed\nINFO parser check 012 passed\nINFO parser check 013 passed\nINFO parser check 014 passed\nINFO parser check 015 passed\nINFO parser check 016 passed\nINFO parser check 017 passed\nINFO parser check 018 passed\nINFO parser check 019 passed\nINFO parser check 020 passed\nINFO parser check 021 passed\nINFO parser check 022 passed\nINFO parser check 023 passed\nINFO parser check 024 passed\nINFO parser check 025 passed\nINFO parser check 026 passed\nINFO parser check 027 passed\nINFO parser check 028 passed\nERROR parser: missing espresso marker"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_synthetic_link",
+            "name": "fixture_build_log",
+            "input": {
+              "stage": "link"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_synthetic_link",
+            "content": [
+              {
+                "type": "text",
+                "text": "INFO linker check 001 passed\nINFO linker check 002 passed\nINFO linker check 003 passed\nINFO linker check 004 passed\nINFO linker check 005 passed\nINFO linker check 006 passed\nINFO linker check 007 passed\nINFO linker check 008 passed\nINFO linker check 009 passed\nINFO linker check 010 passed\nINFO linker check 011 passed\nINFO linker check 012 passed\nINFO linker check 013 passed\nINFO linker check 014 passed\nINFO linker check 015 passed\nINFO linker check 016 passed\nINFO linker check 017 passed\nINFO linker check 018 passed\nINFO linker check 019 passed\nINFO linker check 020 passed\nINFO linker check 021 passed\nINFO linker check 022 passed\nINFO linker check 023 passed\nINFO linker check 024 passed\nINFO linker check 025 passed\nINFO linker check 026 passed\nINFO linker check 027 passed\nINFO linker check 028 passed\nERROR linker: unused fixture symbol"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  ]
+}

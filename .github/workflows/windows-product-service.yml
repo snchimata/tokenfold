@@ -1,0 +1,39 @@
+name: Windows product service
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-product-service:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'product-service-qualification')
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Require a disposable GitHub-hosted runner
+        run: |
+          if ('${{ runner.environment }}' -ne 'github-hosted') { throw 'Expected a GitHub-hosted runner' }
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: git rev-parse HEAD 'HEAD^{tree}'
+      - run: cargo build --locked --release -p tokenfold-cli -p tokenfold-proxy --bin tokenfold --bin tokenfold-proxy
+      - name: Verify shipped service install, restart, crash recovery and uninstall
+        env:
+          TOKENFOLD_WINDOWS_PRODUCT_TEST: '1'
+        run: |
+          $env:RUNNER_ENVIRONMENT = '${{ runner.environment }}'
+          powershell.exe -NoProfile -NonInteractive -File tests/spikes/windows_service_lifecycle.ps1 -Cli target/release/tokenfold.exe -Proxy target/release/tokenfold-proxy.exe
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Install and verify the same-run npm proxy offline
+        env:
+          TOKENFOLD_TEST_NPM_BIN_DIR: target/release
+        run: node --test scripts/stage-npm-platform-packages.test.mjs

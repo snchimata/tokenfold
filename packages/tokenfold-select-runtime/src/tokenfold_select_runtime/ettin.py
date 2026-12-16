@@ -4,13 +4,14 @@ No downloads, trainer imports, base-weight loading, generation or CPU fallback.
 512-group/multiwindow admission is an experimental inference policy, not evidence
 that the development fit covered those shapes. Existing v2 APIs are unchanged.
 """
+import hashlib
 import importlib.metadata
 import json
 import os
 from pathlib import Path
 import re
 
-from .integrity import sha
+from .integrity import bounded_bytes, sha
 from .protocol import RESPONSE_BYTES, decode, encode_response, validate_request
 
 PROFILE = 'ettin7999-whole-group-query-repeat-v1'
@@ -25,16 +26,57 @@ ENVIRONMENT = {'torch': '2.11.0+cu128', 'transformers': '5.19.0', 'safetensors':
                'tokenizers': '0.23.2', 'huggingface_hub': '1.33.0'}
 
 
-def inspect_bundle(directory, manifest_sha256):
+INT8_ENVIRONMENT = {'onnxruntime': '1.30.0'}
+INT8_SHA256 = '3f63f24f418788fd43c3d7609f26d1e096ae7c1cd7de9ebac57ce592f2cbc5c0'
+INT8_REVISION = 'fd8231d3cdc1efc46f7a6d7d83ca88b336a953591d63ea431407c8b13b990309'
+
+
+INT8_MANIFEST = '03f20f46defab861c35b4684d8dc28e54e0f2171212f0decde0a214dc8dcc18b'
+HEAD_SHA256 = '662f077a3358d042df3cd17f3d94ff7c9ee572b57ffcf5416c2e09bda1076836'
+
+
+def verified_head(root):
+    path = root / 'head.safetensors'
+    if not path.resolve(strict=True).is_relative_to(root):
+        raise ValueError('head_outside_bundle')
+    data = bounded_bytes(path, 2368916)
+    if hashlib.sha256(data).hexdigest() != HEAD_SHA256:
+        raise ValueError('head_pin_mismatch')
+    return data
+
+
+def verify_encoder(root):
+    path = root / 'encoder.int8.onnx'
+    if not path.resolve(strict=True).is_relative_to(root):
+        raise ValueError('int8_encoder_outside_bundle')
+    data = bounded_bytes(path, 266109770)
+    if hashlib.sha256(data).hexdigest() != INT8_SHA256:
+        raise ValueError('int8_encoder_pin_mismatch')
+    return data
+
+
+def _int8_session(root):
+    # Pass only the verified self-contained graph, never a reopenable path.
+    data = verify_encoder(root)
+    import onnxruntime as ort
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 8
+    return ort.InferenceSession(data, options, providers=['CPUExecutionProvider'])
+
+
+def inspect_bundle(directory, manifest_sha256, *, int8=False):
     """Caller-pinned, confined byte/geometry inspection, never rights/quality proof."""
     root = Path(directory)
     if not root.is_absolute() or not isinstance(manifest_sha256, str) or not re.fullmatch('[0-9a-f]{64}', manifest_sha256):
         raise ValueError('absolute_bundle_and_exact_manifest_pin_required')
     root = root.resolve(strict=True)
     path = root / 'ettin-manifest.json'
-    if not path.resolve(strict=True).is_relative_to(root) or sha(path, 65536) != manifest_sha256:
+    if not path.resolve(strict=True).is_relative_to(root):
         raise ValueError('ettin_manifest_pin_mismatch')
-    manifest = decode(path.read_bytes())
+    raw = bounded_bytes(path, 65536)
+    if hashlib.sha256(raw).hexdigest() != manifest_sha256:
+        raise ValueError('ettin_manifest_pin_mismatch')
+    manifest = decode(raw)
     if (not isinstance(manifest, dict)
             or manifest.get('kind') != 'tokenfold-select-v3-ettin-joint-development-bundle-v1'
             or manifest.get('profile') != PROFILE or manifest.get('limits') != LIMITS
@@ -46,17 +88,33 @@ def inspect_bundle(directory, manifest_sha256):
             or not isinstance(manifest.get('revision'), str) or not re.fullmatch('[0-9a-f]{64}', manifest['revision'])
             or not isinstance(manifest.get('files'), dict) or set(manifest['files']) != set(CAPS)):
         raise ValueError('exact_unqualified_ettin_bundle_profile_required')
+    config_raw = b''
     for name, cap in CAPS.items():
+        # Only the pinned derivative can replace the source checkpoint.
+        if name == 'model.safetensors' and int8 and not (root / name).exists():
+            if manifest_sha256 != INT8_MANIFEST:
+                raise ValueError('standalone_manifest_mismatch')
+            verified_head(root)
+            continue
         path = root / name
         pin = manifest['files'][name]
         if (not path.resolve(strict=True).is_relative_to(root) or not isinstance(pin, dict)
                 or set(pin) != {'bytes', 'sha256'}
                 or type(pin['bytes']) is not int or not 0 < pin['bytes'] <= cap
-                or path.stat().st_size != pin['bytes'] or sha(path, cap) != pin['sha256']):
+                or path.stat().st_size != pin['bytes']):
+            raise ValueError('ettin_bundle_file_pin_mismatch')
+        if name == 'config.json':
+            config_raw = bounded_bytes(path, cap)
+            digest = hashlib.sha256(config_raw).hexdigest()
+            if len(config_raw) != pin['bytes']:
+                raise ValueError('ettin_bundle_file_pin_mismatch')
+        else:
+            digest = sha(path, cap)
+        if digest != pin['sha256']:
             raise ValueError('ettin_bundle_file_pin_mismatch')
     if manifest['files']['model.safetensors']['sha256'] != manifest['revision']:
         raise ValueError('checkpoint_revision_mismatch')
-    config = decode((root / 'config.json').read_bytes())
+    config = decode(config_raw)
     if (not isinstance(config, dict) or config.get('architectures') != ['ModernBertModel'] or config.get('hidden_size') != 768
             or config.get('num_hidden_layers') != 22 or config.get('max_position_embeddings') != CONTEXT
             or config.get('vocab_size') != 50368):
@@ -116,13 +174,16 @@ class EttinDevelopmentScorer:
 
     def __init__(self, directory, manifest_sha256, *, development=False, precision=None, device='cuda:0'):
         if (development is not True or device not in ('cpu', 'cuda:0')
-                or precision != ('fp32' if device == 'cpu' else 'fp32-parameters-bf16-autocast')):
+                or precision not in (('fp32', 'int8-onnx') if device == 'cpu' else ('fp32-parameters-bf16-autocast',))):
             raise ValueError('explicit_ettin_development_precision_required')
+        self.int8 = precision == 'int8-onnx'
         self.device = device
         self.root = Path(directory).resolve()
         self.pin = manifest_sha256
-        self.manifest = inspect_bundle(directory, manifest_sha256)
+        self.manifest = inspect_bundle(directory, manifest_sha256, int8=self.int8)
         self.revision = self.manifest['revision']
+        if self.int8 and self.revision != INT8_REVISION:
+            raise ValueError('int8_encoder_revision_mismatch')
         self._tokenizer = self._model = self._torch = None
         self.last_receipt = None
 
@@ -134,11 +195,13 @@ class EttinDevelopmentScorer:
         if any(os.environ.get(key) != value for key, value in required):
             raise ValueError('explicit_cuda0_offline_environment_required' if cuda
                              else 'explicit_cpu_offline_environment_required')
-        for name, expected in ENVIRONMENT.items():
+        versions = ENVIRONMENT | INT8_ENVIRONMENT if self.int8 else ENVIRONMENT
+        for name, expected in versions.items():
             actual = importlib.metadata.version(name)
             if actual != expected and not (name == 'torch' and not cuda and actual in ('2.11.0', '2.11.0+cpu')):
                 raise ValueError('exact_ettin_runtime_environment_required')
-        inspect_bundle(self.root, self.pin)
+        inspect_bundle(self.root, self.pin, int8=self.int8)
+        standalone = self.int8 and not (self.root / "model.safetensors").exists()
         import torch
         from safetensors.torch import load_file
         from transformers.initialization import no_init_weights
@@ -161,7 +224,7 @@ class EttinDevelopmentScorer:
         class Model(torch.nn.Module):
             def __init__(self):
                 super().__init__()
-                self.encoder = ModernBertModel(config)
+                self.encoder = None if standalone else ModernBertModel(config)
                 self.head = torch.nn.Sequential(torch.nn.Linear(768, 768, bias=False), torch.nn.GELU(),
                     torch.nn.LayerNorm(768, eps=1e-5), torch.nn.Linear(768, 1, bias=True))
 
@@ -175,18 +238,31 @@ class EttinDevelopmentScorer:
                     if not previous <= start < end <= input_ids.shape[1]:
                         raise ValueError('ordered_nonempty_content_ranges_required')
                     previous = end
-                states = self.encoder(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state[0]
+                if self.encoder is None:
+                    states = torch.from_numpy(self.session.run(None, {'ids': input_ids.numpy()})[0])
+                    if states.shape != (input_ids.shape[1], 768) or states.dtype != torch.float32:
+                        raise ValueError('int8_encoder_state_mismatch')
+                else:
+                    states = self.encoder(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state[0]
                 pooled = torch.stack([states[start:end].mean(0) for start, end in ranges])
                 return self.head(pooled).squeeze(-1)
 
         with no_init_weights():
             model = Model()
-        model.load_state_dict(load_file(str(self.root / 'model.safetensors'), device='cpu'), strict=True, assign=True)
-        if sum(p.numel() for p in model.parameters()) != 149606401 or any(p.dtype != torch.float32 for p in model.parameters()):
+        if standalone:
+            from safetensors.torch import load
+            weights = load(verified_head(self.root))
+        else:
+            weights = load_file(str(self.root / 'model.safetensors'), device='cpu')
+        model.load_state_dict(weights, strict=True, assign=True)
+        if sum(p.numel() for p in model.parameters()) != (592129 if standalone else 149606401) or any(p.dtype != torch.float32 for p in model.parameters()):
             raise ValueError('complete_fp32_ettin_checkpoint_required')
         model.to(self.device).eval()
         if any(p.device != torch.device(self.device) for p in model.parameters()):
             raise ValueError('actual_cuda0_placement_required' if cuda else 'actual_cpu_placement_required')
+        if self.int8:
+            model.encoder = None
+            model.session = _int8_session(self.root)
         self._torch, self._model = torch, model
 
     def admit(self, request):

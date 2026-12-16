@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "tokenfold"
 description = "Token-compression toolkit for LLM payloads (Python binding over the tokenfold-core Rust crate)"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 keywords = ["llm", "tokens", "compression", "tokenizer", "openai", "json", "prompt-engineering", "cli", "token-optimization"]
@@ -17,6 +17,7 @@ classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Libraries :: Python Modules",
@@ -25,7 +26,13 @@ classifiers = [
 dynamic = ["version"]
 
 [project.optional-dependencies]
-select = ["tokenfold-select-runtime>=0.6.0,<0.7.0"]
+agno = ["agno>=3.3.3"]
+autogen = ["autogen-core>=0.7.5"]
+crewai = ["crewai>=1.15.52"]
+langchain = ["langchain-core>=1.9.4"]
+strands = ["strands-agents>=1.69.0"]
+litellm = ["litellm>=1.108.28"]
+select = ["tokenfold-select-runtime>=0.7.0,<0.8.0"]
 
 [tool.maturin]
 # The compiled Cargo artifact is named "tokenfold_py" (see ../Cargo.toml's [lib] comment,
@@ -33,7 +40,8 @@ select = ["tokenfold-select-runtime>=0.6.0,<0.7.0"]
 # the private "tokenfold._native" Python import name regardless.
 module-name = "tokenfold._native"
 python-source = "python"
-# abi3-py312 is enabled on the pyo3 dependency itself (see ../Cargo.toml); this feature just
+exclude = ["**/__pycache__/**", "**/*.pyc", "**/*.pyo"]
+# abi3-py311 is enabled on the pyo3 dependency itself (see ../Cargo.toml); this feature just
 # turns on pyo3's "extension-module" (never active for plain `cargo build`/`cargo test
 # --workspace` -- see that Cargo.toml's comment).
 features = ["extension-module"]

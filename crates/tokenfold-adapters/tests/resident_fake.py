@@ -43,10 +43,13 @@ while True:
         send(id,'ready',dict(phase='admitted'))
         if query=='cold_load': time.sleep(1.2)
         send(id,'ready',dict(phase='loaded'))
-        (root/'active').write_text(query)
+        # Other processes use existence as the readiness signal; publish complete contents.
+        pending=root/'active.pending'
+        pending.write_text(query)
+        pending.replace(root/'active')
         if query=='hold': time.sleep(60)
         if query=='inference_timeout': time.sleep(2)
         pairs=[[g['id'],float('nan') if query=='nan' else 1.25] for g in body['groups']]
         if query=='id_mismatch': pairs[0][0]='wrong'
         response=dict(schema_version=1,model_revision='wrong' if query=='revision' else body['model_revision'],scores=pairs)
-        send(id+1 if query=='stale' else id,'scores',dict(response=response,diagnostics=dict(outside_training_group_counts=True,cross_window_context_unqualified=False)))
+        send(id+1 if query=='stale' else id,'scores',dict(response=response,diagnostics=dict(outside_training_group_counts=mode!="hybrid",cross_window_context_unqualified=False)))

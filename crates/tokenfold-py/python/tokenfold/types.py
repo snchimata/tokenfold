@@ -17,29 +17,89 @@ AccountingScope: TypeAlias = Literal["rendered_text", "provider_request"]
 FitReason: TypeAlias = Literal["selection_disabled", "runtime_unavailable", "no_optional_groups", "required_over_budget", "unsupported_selection", "selection_limit", "scorer_failure", "scorer_timeout", "scorer_queue_timeout", "scorer_response_invalid", "no_valid_fit", "no_gain", "unknown_accounting", "estimated_fit"]
 
 
-def _json(value: object) -> str:
-    """Reject coercion and cycles before JSON encoding; source bounds are native-owned."""
+class _JsonBudgetExceeded(Exception):
+    pass
+
+
+def _json(value: object, *, path_errors: bool = False, max_units: int | None = None) -> str:
+    """Reject coercion and cycles before JSON encoding; native code owns the exact byte limit."""
     active: set[int] = set()
+    path: list[tuple[int, bool]] = []
+
+    def invalid(message: str, detail: str | None = None) -> InvalidInputError:
+        if not path_errors:
+            return InvalidInputError(message)
+        # Object member positions, unlike keys or types supplied by the caller, are safe to log.
+        location = "$" + "".join(f"[member {index}]" if member else f"[{index}]" for index, member in path)
+        return InvalidInputError(f"{detail or message} at {location}")
+
+    bounded = max_units is not None
+    remaining = 0 if max_units is None else max_units
+
+    def charge(units: int) -> None:
+        nonlocal remaining
+        remaining -= units
+        if remaining < 0:
+            raise _JsonBudgetExceeded()
+
+    def check_text(text: str) -> None:
+        if not text.isascii():
+            try:
+                text.encode("utf-8")
+            except UnicodeError:
+                raise invalid("invalid Unicode string") from None
+
     def walk(item: object, depth: int) -> None:
         if depth > 64:
-            raise InvalidInputError("JSON depth exceeds 64")
-        if type(item) in (str, type(None), bool):
+            raise invalid("JSON depth exceeds 64")
+        if type(item) is str:
+            if bounded:
+                charge(len(item) + 2)
+            if path_errors:
+                check_text(item)
             return
-        if isinstance(item, (int, float)) and type(item) in (int, float):
-            if not math.isfinite(item) or (int(item) == item and abs(item) > 2**53 - 1):
-                raise InvalidInputError("unsafe JSON number")
+        if item is None or type(item) is bool:
+            if bounded:
+                charge(4)
             return
-        if type(item) not in (list, dict) or id(item) in active:
-            raise InvalidInputError("invalid JSON value or cycle")
+        if type(item) is int or type(item) is float:
+            if bounded:
+                charge(1)
+            if path_errors and type(item) is int and abs(item) > 2**53 - 1:
+                raise invalid("unsafe JSON number", "unsafe integer")
+            if not math.isfinite(item):
+                raise invalid("unsafe JSON number", "non-finite number")
+            if int(item) == item and abs(item) > 2**53 - 1:
+                raise invalid("unsafe JSON number", "unsafe integer")
+            return
+        # Exact types avoid both instance __class__ lookup and metaclass equality.
+        if type(item) is not list and type(item) is not dict:
+            raise invalid("invalid JSON value or cycle", "unsupported object")
+        if id(item) in active:
+            raise invalid("invalid JSON value or cycle", "cyclic object")
         active.add(id(item))
-        if isinstance(item, dict):
-            for key, child in item.items():
+        if bounded:
+            charge(2 + max(0, len(item) - 1))
+        if type(item) is dict:
+            for index, (key, child) in enumerate(item.items()):
+                if path_errors:
+                    path.append((index, True))
                 if type(key) is not str:
-                    raise InvalidInputError("JSON keys must be strings")
+                    raise invalid("JSON keys must be strings")
+                if bounded:
+                    charge(len(key) + 3)
+                if path_errors:
+                    check_text(key)
                 walk(child, depth + 1)
-        elif isinstance(item, list):
-            for child in item:
+                if path_errors:
+                    path.pop()
+        else:
+            for index, child in enumerate(item):
+                if path_errors:
+                    path.append((index, False))
                 walk(child, depth + 1)
+                if path_errors:
+                    path.pop()
         active.remove(id(item))
     try:
         walk(value, 0)
@@ -170,6 +230,7 @@ class Receipt:
     groups_dropped: tuple[str, ...]
     warnings: tuple[FitWarning, ...]
     timings_ms: TimingsMs
+    feature_digest: str | None = None
     def to_json(self) -> str:
         return _native.receipt_json(json.dumps(asdict(self), ensure_ascii=False, separators=(",", ":")))
     @classmethod

@@ -6,11 +6,15 @@
 # bytes (regenerate the `sha256` field, deliberately, whenever a fixture is intentionally
 # updated — see the "Updating golden fixtures" note at the bottom of this file).
 
+# Preset defaults require nonempty, distinct critical literals visible before decoding.
+# These check presence, not order or multiplicity; the byte and recovery checks cover those.
+
 [[golden]]
 transform_id = "json_minify"
 version = "1.0.0"
 input = "tests/golden/json_minify/simple_object.in.json"
 expected = "tests/golden/json_minify/simple_object.out.json"
+critical_tokens = ['"b"', '1', '"a"', '2']
 description = "Simple object with keys out of alphabetical order and extra whitespace: whitespace stripped, key order preserved"
 sha256 = "a1d46c3cdb4e5795c8d637f80daeb578ebb1a9a65dc1ed5f11f51794c3c89f3a"
 
@@ -19,6 +23,7 @@ transform_id = "json_minify"
 version = "1.0.0"
 input = "tests/golden/json_minify/nested_array.in.json"
 expected = "tests/golden/json_minify/nested_array.out.json"
+critical_tokens = ['"items"', '"id"', '"alpha"', '"beta"', '"count"']
 description = "Nested array of objects with mixed whitespace/indentation: no key reordering"
 sha256 = "8adcc8bab6105516418160b00511824e84ed977db3701ee8924a6ef92f08b853"
 
@@ -27,8 +32,46 @@ transform_id = "json_minify"
 version = "1.0.0"
 input = "tests/golden/json_minify/string_escapes.in.json"
 expected = "tests/golden/json_minify/string_escapes.out.json"
+critical_tokens = ['line1\nline2', '\"quoted\"', 'backslash\\', 'unicode\u00e9']
 description = "String value containing \\n, \\\", \\\\, and a unicode escape: preserved verbatim"
 sha256 = "8fa36b145b06ffba204001aafec4f2b641812e4720bd7341fe4263046efbc5c0"
+
+[[golden]]
+transform_id = "json_field_fold"
+version = "1.1.0"
+input = "tests/golden/json_field_fold/dispatch_rows.in.json"
+expected = "tests/golden/json_field_fold/dispatch_rows.out.json"
+critical_tokens = [
+  "a-041", "a-042", "a-043", "a-044", "a-045", "a-046", "a-047", "a-048", "a-049", "a-050",
+  "ready", "accepted", "null", "blocked", "pending", "capacity",
+]
+description = "Foldable dispatch rows preserve field insertion order and a sparse sibling retains absent versus explicit null"
+sha256 = "6ad1b76dc5c387a7efeb7eb46936c737961a89a560c37d77fda9734f27a68e62"
+
+[[golden]]
+transform_id = "json_value_dict"
+version = "1.0.0"
+input = "tests/golden/json_value_dict/repeated_diagnostics.in.json"
+expected = "tests/golden/json_value_dict/repeated_diagnostics.out.json"
+critical_tokens = [
+  "job-041", "job-042", "job-043", "job-044", "job-045",
+  "has not reached the readiness barrier yet", "has reached the readiness barrier",
+  '"remaining_attempts":3', '"remaining_attempts":0',
+]
+description = "Repeated nested diagnostic objects recover under their original per-job keys in order"
+sha256 = "007c659e2e343664ba47a35b589e479d0ac2878f1d8d93ef3dfb383c0d18f8cd"
+
+[[golden]]
+transform_id = "log_field_fold"
+version = "1.3.0"
+input = "tests/golden/log_field_fold/dispatch.in.txt"
+expected = "tests/golden/log_field_fold/dispatch.out.txt"
+critical_tokens = [
+  "0041", "0042", "0043", "0044", "0045", "0046", "0047", "0048",
+  "200", "429", "32", "31", "38", "35", "37", "33", "34", "36", "source=internal",
+]
+description = "An ordered dispatch log recovers each varying request, status and duration byte for byte"
+sha256 = "ed844f6a7f7c77ae947f18501dece1f54bd57751bf2cfdd8fe4376dd6ebad7a4"
 
 [[golden]]
 transform_id = "log_compaction"
@@ -56,7 +99,7 @@ sha256 = "beadc10c186b885094992efbb910c8075b5a0c9cb28ebf6a5405943205fb6ee8"
 
 [[golden]]
 transform_id = "diff_compaction"
-version = "1.0.0"
+version = "1.1.0"
 input = "tests/golden/diff_compaction/small_diff.in.txt"
 expected = "tests/golden/diff_compaction/small_diff.out.txt"
 description = "Small unified diff for one file: headers and changed +/- bodies kept, two runs of context lines each collapse to an evidence marker"

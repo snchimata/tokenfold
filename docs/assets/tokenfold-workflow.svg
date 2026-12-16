@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 288" width="1200" height="288" role="img" aria-labelledby="title desc">
+  <title id="title">Agent requests through the local proxy</title>
+  <desc id="desc">Claude Code or Codex sends a request to the local Tokenfold proxy. Tokenfold compresses eligible tool results before forwarding the request to the configured provider.</desc>
+  <defs>
+    <linearGradient id="night" x2="1" y2=".35"><stop stop-color="#091325"/><stop offset="1" stop-color="#102c3a"/></linearGradient>
+    <linearGradient id="mint"><stop stop-color="#c2fff0"/><stop offset="1" stop-color="#40ebc6"/></linearGradient>
+  </defs>
+  <rect width="1200" height="288" rx="26" fill="url(#night)"/>
+  <g font-family="Arial, Helvetica, sans-serif" fill="#f3fcff">
+    <g fill="none" stroke="#62efce" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M336 144H389m-13-13 13 13-13 13M808 144H861m-13-13 13 13-13 13"/>
+      <path d="M159 65h42v35h-42zM168 75l7 7-7 7m13 0h10"/>
+      <path d="M1000 69h40v13h-40zM1000 90h40v13h-40zM1008 75h1m-1 21h1"/>
+    </g>
+    <rect x="410" y="30" width="380" height="228" rx="22" fill="#103640" stroke="#329e91" stroke-width="2"/>
+    <path d="M574 60h55l-13 19h-55z" fill="url(#mint)"/>
+    <path d="M561 79h55l13 19h-55z" fill="#089a91"/>
+    <path d="M574 98h55l-8 11h-55z" fill="url(#mint)"/>
+    <g text-anchor="middle">
+      <g font-size="32" font-weight="bold">
+        <text x="180" y="155">Coding agent</text>
+        <text x="600" y="155" fill="#85f6dc">Local proxy</text>
+        <text x="1020" y="155">Provider</text>
+      </g>
+      <g font-size="25" fill="#c5dfe8">
+        <text x="180" y="202">Claude Code or Codex</text>
+        <text x="600" y="197">Tokenfold compresses</text>
+        <text x="600" y="228">eligible tool results</text>
+        <text x="1020" y="202">Receives the request</text>
+      </g>
+    </g>
+  </g>
+</svg>

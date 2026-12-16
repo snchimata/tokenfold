@@ -31,6 +31,7 @@ export interface CompressionReceipt {
   schema_version: string; status: "compressed" | "passthrough"; original_tokens: number;
   compressed_tokens: number; saved_tokens: number; savings_ratio: number; savings_pct: number;
   estimator: EstimatorInfo; preset: Preset; format: string; output_encoding: string; task_scope: string;
+  feature_digest?: string;
   request_id: string | null; pipeline: PipelineReport | null; quality: QualityReport | null;
   budget: BudgetReport | null; encoding: EncodingReport | null; pruning: PruningReport | null;
   retrieval: RetrievalReport | null; transforms: readonly TransformReport[]; warnings: readonly Warning[];
@@ -65,17 +66,22 @@ function parseReceipt(bytes: Uint8Array, result: ProcessResult): CompressionRece
   try { return parseReport(json); }
   catch (cause) { throw new TokenFoldProcessError("tokenfold returned an invalid JSON receipt", { code: "invalid_report", exitCode: result.exitCode, signal: result.signal, stderr: result.stderr, cause }); }
 }
-/** Read archived v1 or current v2 receipts; unavailable sections remain null. */
+/** Read archived 1.0 and additive 2.x receipts; unavailable sections remain null. */
 export function parseReport(input: string | Uint8Array): CompressionReceipt {
   try {
     const value = JSON.parse(typeof input === "string" ? input : new TextDecoder("utf-8", { fatal: true }).decode(input));
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("not a receipt object");
-    if (!["1.0", "2.0"].includes(value.schema_version)) throw new Error("unsupported receipt schema_version");
-    if (value.schema_version === "1.0") {
+    const version = value.schema_version;
+    const minor = typeof version === "string" && version.startsWith("2.") ? version.slice(2) : "";
+    if (version !== "1.0" && (!minor || /[^0-9]/.test(minor))) throw new Error("unsupported receipt schema_version");
+    if (version === "1.0") {
       if (!Object.hasOwn(value, "preset")) { value.preset = value.mode; delete value.mode; }
       if (!Object.hasOwn(value, "output_encoding")) value.output_encoding = "native";
     }
-    for (const key of ["original_tokens", "compressed_tokens", "saved_tokens", "savings_ratio", "savings_pct"]) {
+    for (const key of ["original_tokens", "compressed_tokens", "saved_tokens"]) {
+      if (!Number.isSafeInteger(value[key]) || value[key] < 0) throw new Error(`invalid ${key}`);
+    }
+    for (const key of ["savings_ratio", "savings_pct"]) {
       if (typeof value[key] !== "number" || !Number.isFinite(value[key]) || value[key] < 0) throw new Error(`invalid ${key}`);
     }
     for (const key of ["status", "preset", "format", "output_encoding", "task_scope"]) {

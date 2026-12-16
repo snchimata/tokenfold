@@ -6,6 +6,9 @@ on:
         type: string
         required: false
         default: ''
+      native_artifact_retention_days:
+        type: number
+        default: 1
 permissions:
   contents: read
 env:
@@ -23,8 +26,14 @@ jobs:
           - {os: macos-15, target: aarch64-apple-darwin}
           - {os: windows-latest, target: x86_64-pc-windows-msvc}
         runtime:
-          - {python: '3.12', node: 22}
+          - {python: '3.11', node: 22}
           - {python: '3.13', node: 24}
+        # Each macOS architecture builds once and tests both runtime pairs on one runner.
+        exclude:
+          - platform: {os: macos-15-intel, target: x86_64-apple-darwin}
+            runtime: {python: '3.11', node: 22}
+          - platform: {os: macos-15, target: aarch64-apple-darwin}
+            runtime: {python: '3.11', node: 22}
     runs-on: ${{ matrix.platform.os }}
     steps:
       - uses: actions/checkout@v6
@@ -46,13 +55,7 @@ jobs:
         shell: bash
         env:
           WHEEL_TARGET: ${{ matrix.platform.target }}
-        run: |
-          # The image bundles Maturin, so the build doesn't fetch a release archive.
-          mkdir -p dist
-          docker run --rm --volume "$GITHUB_WORKSPACE:/io" --env CARGO_TARGET_DIR=/tmp/cargo-target \
-            ghcr.io/pyo3/maturin:v1.16.0@sha256:50bf2ff99eeff7b09332bad9baf4a5e925e2502304ae2f88f48ce8c06fd9957c \
-            build --release --locked --target "$WHEEL_TARGET" --compatibility manylinux2014 \
-            --interpreter /opt/python/cp312-cp312/bin/python --out dist -m crates/tokenfold-py/Cargo.toml
+        run: bash scripts/build-manylinux-wheel.sh
       - if: runner.os != 'Linux'
         uses: PyO3/maturin-action@v1
         with:
@@ -60,14 +63,68 @@ jobs:
           args: --release --locked --out dist -m crates/tokenfold-py/Cargo.toml
           manylinux: auto
       - name: Install current wheel, not checkout code
+        env:
+          TOKENFOLD_WHEEL_TARGET: ${{ matrix.platform.target }}
         shell: bash
         run: |
           python -m pip install --no-deps dist/*.whl
-          python -m pytest python-tests -q
+          python -m pytest python-tests -q --junitxml="$RUNNER_TEMP/sdk.xml"
+          python -I scripts/check-sdk-close.py "$RUNNER_TEMP/sdk.xml"
           python examples/sdk_fit.py
           python scripts/check-release-versions.py
           python scripts/test_release_versions.py
+      - name: Rehearse published wheel replacement and rollback
+        if: matrix.runtime.python == '3.13'
+        shell: bash
+        run: python -I scripts/smoke-wheel-upgrade.py dist/*.whl
+      - name: Optional agent integrations (minimum and latest compatible extras)
+        if: matrix.platform.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        env:
+          LANGSMITH_TRACING: 'false'
+          LANGCHAIN_TRACING_V2: 'false'
+          OTEL_SDK_DISABLED: 'true'
+          CREWAI_DISABLE_TELEMETRY: 'true'
+          AGNO_TELEMETRY: 'false'
+          OPENAI_AGENTS_DISABLE_TRACING: '1'
+        run: |
+          python -m venv "$RUNNER_TEMP/frameworks"
+          source "$RUNNER_TEMP/frameworks/bin/activate"
+          wheel=(dist/*.whl)
+          if [[ "${{ matrix.runtime.python }}" == 3.11 ]]; then
+            deps=(-r python-tests/requirements-frameworks.txt)
+          else
+            deps=(langgraph openai-agents fastapi botocore)
+          fi
+          python -m pip install "${wheel[0]}[agno,autogen,crewai,langchain,strands]" pytest "${deps[@]}"
+          python -m pip check
+          python -c 'import agents, agno, autogen_core, botocore, crewai, fastapi, langchain_core, langgraph, strands'
+          python -m pytest python-tests/test_langchain_*.py python-tests/test_handoff_examples.py \
+            python-tests/test_{agno,autogen,crewai,strands}.py \
+            python-tests/test_sdk_asgi.py::test_documented_fastapi_registration_rewrites_only_the_request \
+            python-tests/test_sdk_bedrock.py::TestBedrockPreparation::test_aws_serializer_accepts_the_prepared_kwargs_for_both_operations \
+            -v --junitxml="$RUNNER_TEMP/frameworks.xml"
+          python -I -c 'import sys, xml.etree.ElementTree as ET; sys.exit(bool(ET.parse(sys.argv[1]).findall(".//skipped")))' "$RUNNER_TEMP/frameworks.xml"
+      - name: LiteLLM pre-call hook (minimum and latest)
+        if: matrix.platform.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        env:
+          LITELLM_LOCAL_MODEL_COST_MAP: 'True'
+          HF_HUB_OFFLINE: '1'
+        run: |
+          python -m venv "$RUNNER_TEMP/litellm"
+          source "$RUNNER_TEMP/litellm/bin/activate"
+          wheel=(dist/*.whl)
+          deps=()
+          if [[ "${{ matrix.runtime.python }}" == 3.11 ]]; then
+            deps=(litellm==1.108.28)
+          fi
+          python -m pip install "${wheel[0]}[litellm]" pytest "${deps[@]}"
+          python -m pip check
+          python -c 'from tokenfold.integrations.litellm import TokenfoldCallback'
+          python -m pytest python-tests/test_litellm.py -q
       - name: Lightweight runtime package without ML
+        if: matrix.runtime.python != '3.11'
         shell: bash
         run: |
           python -m build --outdir dist-runtime packages/tokenfold-select-runtime
@@ -82,13 +139,38 @@ jobs:
           cd packages/tokenfold
           npm ci
           npm run build:native
+      - name: Fingerprint the macOS SDK build
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          shasum -a 256 dist/*.whl packages/tokenfold/native/tokenfold.node target/release/tokenfold > "$RUNNER_TEMP/tokenfold-sdk-artifacts.sha256"
       - name: Shared fixtures, cancellation, concurrency and packed installed execution
         shell: bash
         run: |
-          export TOKENFOLD_TEST_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+          TOKENFOLD_TEST_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+          test -n "$TOKENFOLD_TEST_PYTHON"
+          export TOKENFOLD_TEST_PYTHON
           export TOKENFOLD_TEST_PARITY_PYTHON="$TOKENFOLD_TEST_PYTHON"
           export TOKENFOLD_TEST_BINARY="${{ github.workspace }}/target/release/tokenfold${{ runner.os == 'Windows' && '.exe' || '' }}"
+          if [[ "${{ matrix.runtime.node }}" == 24 ]]; then
+            platform=$(node -p 'process.platform + "-" + process.arch')
+            export TOKENFOLD_TEST_PRIOR_DIR="$RUNNER_TEMP/prior-sdk"
+            mkdir "$TOKENFOLD_TEST_PRIOR_DIR"
+            curl --fail --silent --show-error --retry 3 --max-time 60 \
+              https://registry.npmjs.org/tokenfold/-/tokenfold-0.6.2.tgz -o "$TOKENFOLD_TEST_PRIOR_DIR/tokenfold.tgz"
+            curl --fail --silent --show-error --retry 3 --max-time 60 \
+              "https://registry.npmjs.org/@tokenfold/native-$platform/-/native-$platform-0.6.2.tgz" -o "$TOKENFOLD_TEST_PRIOR_DIR/native-$platform.tgz"
+          fi
           cd packages/tokenfold
+          if [[ "${{ matrix.platform.target }}" == x86_64-unknown-linux-gnu && "${{ matrix.runtime.python }}" == 3.11 ]]; then
+            # Fetch only pinned fixtures. The packed test verifies integrity and runs offline.
+            export TOKENFOLD_TEST_OPENAI_TARBALL="$RUNNER_TEMP/openai-7.74.0.tgz"
+            curl --fail --silent --show-error --retry 3 --max-time 60 \
+              https://registry.npmjs.org/openai/-/openai-7.74.0.tgz -o "$TOKENFOLD_TEST_OPENAI_TARBALL"
+            (cd test/fixtures/official-anthropic && npm ci --ignore-scripts --no-audit --no-fund --omit=optional)
+            (cd test/fixtures/official-gateway && npm ci --ignore-scripts --no-audit --no-fund --omit=optional)
+            export TOKENFOLD_TEST_ANTHROPIC=1 TOKENFOLD_TEST_GATEWAY=1
+          fi
           npm test
       - name: Pack exact platform addon with license and checksum
         if: matrix.runtime.node == 24
@@ -100,15 +182,62 @@ jobs:
           cp packages/tokenfold/native/tokenfold.node LICENSE target/sdk-native-stage/
           npm pack ./target/sdk-native-stage --pack-destination target/sdk-native
           python -c "import hashlib,pathlib; [(p.with_name(p.name+'.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n')) for p in pathlib.Path('target/sdk-native').glob('*.tgz')]"
+      - name: macOS Python 3.11 setup
+        if: runner.os == 'macOS'
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: macOS Node 22 setup
+        if: runner.os == 'macOS'
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Test the macOS SDK runtime floor
+        env:
+          TOKENFOLD_WHEEL_TARGET: ${{ matrix.platform.target }}
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          shasum -a 256 -c "$RUNNER_TEMP/tokenfold-sdk-artifacts.sha256"
+          python -m pip install -r python-tests/requirements-sdk.txt
+          python -m pip install --no-deps dist/*.whl
+          python -m pytest python-tests -q --junitxml="$RUNNER_TEMP/sdk.xml"
+          python -I scripts/check-sdk-close.py "$RUNNER_TEMP/sdk.xml"
+          python examples/sdk_fit.py
+          python scripts/check-release-versions.py
+          python scripts/test_release_versions.py
+          TOKENFOLD_TEST_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+          test -n "$TOKENFOLD_TEST_PYTHON"
+          export TOKENFOLD_TEST_PYTHON
+          export TOKENFOLD_TEST_PARITY_PYTHON="$TOKENFOLD_TEST_PYTHON"
+          export TOKENFOLD_TEST_BINARY="$GITHUB_WORKSPACE/target/release/tokenfold"
+          (cd packages/tokenfold && npm ci && npm test)
+          shasum -a 256 -c "$RUNNER_TEMP/tokenfold-sdk-artifacts.sha256"
+      - name: Verify installed Python provider wrappers
+        if: matrix.platform.target == 'x86_64-pc-windows-msvc' && matrix.runtime.python == '3.13'
+        timeout-minutes: 5
+        shell: bash
+        env:
+          TOKENFOLD_TEST_INSTALLED_WHEEL: '1'
+        run: |
+          python -m pip install -r tests/spikes/python-provider-wrap.requirements.txt
+          python tests/spikes/python_sdk_wrap_native_check.py -v
       - uses: actions/upload-artifact@v7
         if: matrix.runtime.node == 24
         with:
           name: sdk-native-${{ matrix.platform.target }}
           path: target/sdk-native/*
           if-no-files-found: error
+          retention-days: ${{ inputs.native_artifact_retention_days }}
+
+  musl:
+    uses: ./.github/workflows/sdk-musl.yml
+    with:
+      ref: ${{ inputs.ref }}
+      native_artifact_retention_days: ${{ inputs.native_artifact_retention_days }}
 
   sdist:
-    name: installed sdist (Python 3.12)
+    name: installed sdist (Python 3.11)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -117,9 +246,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: actions/setup-python@v6
         with:
-          python-version: '3.12'
+          python-version: '3.11'
       - run: python -m pip install maturin twine -r python-tests/requirements-sdk.txt
       - run: python -m maturin sdist --out dist -m crates/tokenfold-py/Cargo.toml
       - run: python -m twine check dist/*
       - run: python -m pip install dist/*.tar.gz
-      - run: python -m pytest python-tests -q
+      - run: |
+          python -m pytest python-tests -q --junitxml="$RUNNER_TEMP/sdk.xml"
+          python -I scripts/check-sdk-close.py "$RUNNER_TEMP/sdk.xml"

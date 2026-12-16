@@ -1,0 +1,109 @@
+{
+  "agent": "Claude Messages synthetic holdout",
+  "route": "/v1/messages",
+  "history_key": "messages",
+  "envelope": {
+    "model": "claude-sonnet-4-6",
+    "max_tokens": 4096,
+    "tools": [
+      {
+        "name": "fixture_inventory",
+        "description": "Return authored inventory JSON.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "stage": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "stage"
+          ]
+        }
+      }
+    ],
+    "system": [
+      {
+        "type": "text",
+        "text": "Fictional inventory only. Keep IDs and statuses intact.",
+        "cache_control": {
+          "type": "ephemeral",
+          "ttl": "1h"
+        }
+      }
+    ]
+  },
+  "appended": [
+    [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Compare the two synthetic inventory snapshots."
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_synthetic_baseline",
+            "name": "fixture_inventory",
+            "input": {
+              "stage": "baseline"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_synthetic_baseline",
+            "content": [
+              {
+                "type": "text",
+                "text": "{\n  \"area\": \"east\",\n  \"entries\": [\n    {\n      \"record\": 1,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"available\",\n      \"quantity\": 5\n    },\n    {\n      \"record\": 2,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"available\",\n      \"quantity\": 6\n    },\n    {\n      \"record\": 3,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"available\",\n      \"quantity\": 7\n    },\n    {\n      \"record\": 4,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"available\",\n      \"quantity\": 8\n    },\n    {\n      \"record\": 5,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"available\",\n      \"quantity\": 9\n    },\n    {\n      \"record\": 6,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"available\",\n      \"quantity\": 10\n    },\n    {\n      \"record\": 7,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"needs-review\",\n      \"quantity\": 11\n    },\n    {\n      \"record\": 8,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"available\",\n      \"quantity\": 12\n    },\n    {\n      \"record\": 9,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"available\",\n      \"quantity\": 13\n    },\n    {\n      \"record\": 10,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"available\",\n      \"quantity\": 14\n    }\n  ]\n}"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_synthetic_followup",
+            "name": "fixture_inventory",
+            "input": {
+              "stage": "followup"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_synthetic_followup",
+            "content": [
+              {
+                "type": "text",
+                "text": "{\n  \"area\": \"west\",\n  \"entries\": [\n    {\n      \"record\": 1,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"available\",\n      \"quantity\": 5\n    },\n    {\n      \"record\": 2,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"available\",\n      \"quantity\": 6\n    },\n    {\n      \"record\": 3,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"needs-review\",\n      \"quantity\": 7\n    },\n    {\n      \"record\": 4,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"available\",\n      \"quantity\": 8\n    },\n    {\n      \"record\": 5,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"available\",\n      \"quantity\": 9\n    },\n    {\n      \"record\": 6,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"available\",\n      \"quantity\": 10\n    },\n    {\n      \"record\": 7,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"available\",\n      \"quantity\": 11\n    },\n    {\n      \"record\": 8,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"available\",\n      \"quantity\": 12\n    },\n    {\n      \"record\": 9,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"available\",\n      \"quantity\": 13\n    },\n    {\n      \"record\": 10,\n      \"label\": \"training inventory row\",\n      \"category\": \"fixtures only\",\n      \"location\": \"Shelf Café\",\n      \"status\": \"available\",\n      \"quantity\": 14\n    }\n  ]\n}"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  ]
+}

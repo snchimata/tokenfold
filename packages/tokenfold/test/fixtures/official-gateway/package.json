@@ -1,0 +1,10 @@
+{
+  "name": "tokenfold-test-official-gateway",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {
+    "@ai-sdk/gateway": "4.0.154",
+    "ai": "7.0.181",
+    "zod": "4.6.7"
+  }
+}

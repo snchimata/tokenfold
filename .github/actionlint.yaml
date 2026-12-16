@@ -1,0 +1,4 @@
+self-hosted-runner:
+  labels:
+    # GitHub-hosted and verified by AppImage CI; missing from actionlint 1.7.12.
+    - ubuntu-26.04-arm

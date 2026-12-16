@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 268" width="1200" height="268" role="img" aria-labelledby="title desc">
+  <title id="title">One API response. All 30 records preserved.</title>
+  <desc id="desc">In the bundled API response, removing JSON whitespace changed the exact local o200k_base count from 3,812 to 2,366 tokens. A reduction of 1,446 tokens, or 37.9 percent.</desc>
+  <defs>
+    <pattern id="hatch" width="9" height="9" patternUnits="userSpaceOnUse" patternTransform="rotate(35)"><path d="M0 0V9" stroke="#688590" stroke-width="3"/></pattern>
+  </defs>
+  <rect width="1200" height="268" rx="24" fill="#0d2030"/>
+  <g font-family="Arial, Helvetica, sans-serif">
+    <text x="44" y="52" font-size="28" font-weight="700" fill="#fff">One API response. All 30 records preserved.</text>
+    <g font-size="23" fill="#d2e1ed">
+      <text x="44" y="112">Original</text><text x="44" y="170">Compact</text>
+    </g>
+    <rect x="173" y="86" width="560" height="34" rx="7" fill="#a9bde1"/>
+    <rect x="173" y="144" width="560" height="34" rx="7" fill="url(#hatch)"/>
+    <rect x="173" y="144" width="347.58" height="34" rx="7" fill="#75f5d6"/>
+    <g font-size="25" font-family="Consolas, monospace" fill="#fff" text-anchor="end">
+      <text x="841" y="112">3,812</text><text x="841" y="170">2,366</text>
+    </g>
+    <path d="M886 46V220" stroke="#395061"/>
+    <g text-anchor="middle" fill="#75f5d6">
+      <text x="1039" y="130" font-size="68" font-weight="700" letter-spacing="-3">37.9%</text>
+      <text x="1039" y="170" font-size="25">fewer tokens</text>
+    </g>
+    <text x="44" y="232" font-size="20" fill="#afc8d9">examples/api_response.json   ·   o200k_base   ·   JSON whitespace only</text>
+  </g>
+</svg>

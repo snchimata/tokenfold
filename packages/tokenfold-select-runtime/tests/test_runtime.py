@@ -1,15 +1,23 @@
 import sys
 from pathlib import Path
+import tomllib
 import unittest
 from unittest.mock import patch
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from tokenfold_select_runtime import __version__
+# CI uses -I after installing the wheel; never shadow it with checkout code.
+if not sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+from tokenfold_select_runtime import __version__, worker
 from tokenfold_select_runtime.provision import dependency_commands
 from tokenfold_select_runtime.protocol import decode, validate_request
 
 class RuntimeTests(unittest.TestCase):
     def test_version_and_exact_profiles(self):
-        self.assertEqual(__version__, '0.6.2')
+        if sys.flags.isolated:
+            from importlib.metadata import distribution
+            installed = distribution('tokenfold-select-runtime').locate_file('tokenfold_select_runtime/worker.py')
+            self.assertEqual(Path(worker.__file__).resolve(), installed.resolve())
+        manifest = Path(__file__).resolve().parents[1] / 'pyproject.toml'
+        self.assertEqual(__version__, tomllib.loads(manifest.read_text(encoding='utf8'))['project']['version'])
         cpu = dependency_commands('python', 'cpu')
         cuda = dependency_commands('python', 'cuda:0')
         self.assertIn('torch==2.11.0+cpu', cpu[0])
@@ -30,11 +38,21 @@ import io
 import json
 import tempfile
 import threading
-from tokenfold_select_runtime import worker
 from tokenfold_select_runtime.integrity import source_digest, validate_approval
 from tokenfold_select_runtime.provision import atomic_approval, provision
 
 class ApprovalTests(unittest.TestCase):
+    def test_offline_provisioning_refuses_before_setup_or_file_creation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.dict('os.environ', {'TOKENFOLD_OFFLINE': '1'}), \
+                    patch('tokenfold_select_runtime.provision.inspect_bundle',
+                          side_effect=AssertionError('offline provisioning must not read the bundle')), \
+                    patch('subprocess.run', side_effect=AssertionError('offline provisioning must not run pip')):
+                with self.assertRaisesRegex(PermissionError, 'TOKENFOLD_OFFLINE=1'):
+                    provision(root, 'a' * 64, 'cpu', root / 'approval.json', 'human', root)
+            self.assertEqual(list(root.iterdir()), [])
+
     def test_atomic_approval_never_overwrites(self):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/'approval.json'
@@ -44,23 +62,39 @@ class ApprovalTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text()),{'x':1})
             self.assertFalse(path.with_name(path.name+'.pending').exists())
     def test_provision_exact_commands_and_new_environment_reservation(self):
-        for device in ('cpu','cuda:0'):
-            with self.subTest(device=device),tempfile.TemporaryDirectory() as directory:
+        from tokenfold_select_runtime.ettin import INT8_REVISION
+        for device,int8 in (('cpu',False),('cuda:0',False),('cpu',True)):
+            with self.subTest(device=device,int8=int8),tempfile.TemporaryDirectory() as directory:
                 root=Path(directory);output=root/'approval.json';expected=dict(__import__('tokenfold_select_runtime.ettin',fromlist=['ENVIRONMENT']).ENVIRONMENT)
+                if int8: expected['onnxruntime']='1.30.0'
                 expected['torch']='2.11.0+cpu' if device=='cpu' else '2.11.0+cu128'
                 def create(environment):
                     executable=environment/('Scripts/python.exe' if __import__('os').name=='nt' else 'bin/python')
                     executable.parent.mkdir();executable.write_bytes(b'test-python')
                 from types import SimpleNamespace
-                with patch('tokenfold_select_runtime.provision.inspect_bundle',return_value={'revision':'a'*64}),patch('venv.EnvBuilder.create',side_effect=create),patch('subprocess.run',return_value=SimpleNamespace(stdout=json.dumps(expected))) as run:
-                    config=provision(root,'b'*64,device,output,'human',root)
+                with patch('tokenfold_select_runtime.ettin.verify_encoder') as verify,patch('tokenfold_select_runtime.provision.inspect_bundle',return_value={'revision':INT8_REVISION}),patch('venv.EnvBuilder.create',side_effect=create),patch('subprocess.run',return_value=SimpleNamespace(stdout=json.dumps(expected))) as run:
+                    config=provision(root,'b'*64,device,output,'human',root,int8=int8)
+                    self.assertEqual(verify.call_count,int(int8))
+                    self.assertEqual(config['precision']=='int8-onnx',int8)
+                    self.assertEqual('onnxruntime==1.30.0' in run.call_args_list[2].args[0],int8)
                     self.assertEqual(run.call_args_list[0].args[0],[config['python_executable'],'-I','-m','ensurepip','--upgrade','--default-pip'])
-                    self.assertEqual(run.call_args_list[1].args[0],dependency_commands(config['python_executable'],device)[0])
-                    self.assertEqual(run.call_args_list[2].args[0],dependency_commands(config['python_executable'],device)[1])
+                    self.assertEqual(run.call_args_list[1].args[0],dependency_commands(config['python_executable'],device,int8=int8)[0])
+                    self.assertEqual(run.call_args_list[2].args[0],dependency_commands(config['python_executable'],device,int8=int8)[1])
                     self.assertEqual(config['runtime_source_sha256'],source_digest())
                     self.assertEqual(json.loads(output.read_text()),config)
                     with self.assertRaises(FileExistsError): provision(root,'b'*64,device,output,'human',root)
                     self.assertEqual(run.call_count,4)
+    def test_int8_requires_cpu_and_verified_encoder_before_setup(self):
+        from tokenfold_select_runtime.ettin import INT8_REVISION
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            with self.assertRaisesRegex(ValueError,'int8_requires_cpu'):
+                provision(root,'b'*64,'cuda:0',root/'approval.json','human',root,int8=True)
+            with patch('tokenfold_select_runtime.provision.inspect_bundle',return_value={'revision':INT8_REVISION}):
+                with self.assertRaises((ValueError,FileNotFoundError)):
+                    provision(root,'b'*64,'cpu',root/'approval.json','human',root,int8=True)
+            self.assertFalse(list(root.iterdir()))
+
     def test_failed_setup_does_not_approve_or_reuse_environment(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);output=root/'approval.json'
@@ -72,8 +106,13 @@ class ApprovalTests(unittest.TestCase):
         import sys,hashlib
         from tokenfold_select_runtime.integrity import sha
         with tempfile.TemporaryDirectory() as directory:
-            config=dict(python_executable=sys.executable,python_sha256=sha(sys.executable,64*1024*1024),runtime_source=str(Path(worker.__file__).parent),runtime_source_sha256=source_digest(),runtime_version='0.6.2',bundle=directory,manifest_sha256='a'*64,revision='b'*64,device='cpu',precision='fp32',approved_by='human',scratch_root=directory,startup_timeout_ms=120000,inference_timeout_ms=5000,cleanup_timeout_ms=1000)
+            config=dict(python_executable=sys.executable,python_sha256=sha(sys.executable,64*1024*1024),runtime_source=str(Path(worker.__file__).parent),runtime_source_sha256=source_digest(),runtime_version=__version__,bundle=directory,manifest_sha256='a'*64,revision='b'*64,device='cpu',precision='fp32',approved_by='human',scratch_root=directory,startup_timeout_ms=120000,inference_timeout_ms=5000,cleanup_timeout_ms=1000)
             self.assertEqual(validate_approval(config,inspect_model=False),config)
+            int8=dict(config,precision='int8-onnx')
+            with self.assertRaisesRegex(ValueError,'approved_profile_required'):
+                validate_approval(dict(int8,device='cuda:0'),inspect_model=False)
+            with patch('tokenfold_select_runtime.ettin.inspect_bundle',return_value={'revision':int8['revision']}):
+                with self.assertRaisesRegex(ValueError,'int8_revision_mismatch'): validate_approval(int8)
             for key in ('python_sha256','runtime_source_sha256'):
                 changed=dict(config);changed[key]='0'*64
                 with self.assertRaises(ValueError):validate_approval(changed,inspect_model=False)
@@ -111,9 +150,39 @@ class WorkerTests(unittest.TestCase):
             scorer.return_value._load.assert_called_once()
             self.assertEqual([r['op'] for r in self.responses(output)],['ready','ready','closed'])
     def test_offline_audit_blocks_network_and_descendants(self):
-        for event in ('socket.connect','socket.getaddrinfo','socket.bind','subprocess.Popen','os.system'):
+        for event in ('socket.connect','socket.getaddrinfo','socket.bind','socket.sendto','socket.sendmsg',
+                      'subprocess.Popen','os.system'):
             with self.assertRaises(ValueError):worker.offline(event,())
         worker.offline('open',())
+    def test_worker_rejects_unconnected_datagrams_before_send(self):
+        # Audit hooks cannot be removed. Run the real worker entry point in its own interpreter.
+        import subprocess
+        probe = """
+import socket, sys, unittest
+sys.path.insert(0, sys.argv[1])
+from tokenfold_select_runtime import worker
+
+def probe(*_):
+    check = unittest.TestCase()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        with check.assertRaisesRegex(ValueError, 'offline_direct_child_only'):
+            sender.sendto(b'test', address)
+        if hasattr(sender, 'sendmsg'):
+            with check.assertRaisesRegex(ValueError, 'offline_direct_child_only'):
+                sender.sendmsg([b'test'], [], 0, address)
+    with check.assertRaises(BlockingIOError):
+        receiver.recvfrom(16)
+    return True
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+    receiver.bind(('127.0.0.1', 0))
+    receiver.setblocking(False)
+    address = receiver.getsockname()
+    worker.serve = probe
+    assert worker.main() is True, 'worker did not run probe'
+"""
+        subprocess.run([sys.executable, '-I', '-B', '-c', probe, str(Path(worker.__file__).resolve().parents[1])],
+                       check=True, timeout=10)
     def test_frames_are_bounded_strict_and_monotonic(self):
         import struct
         for data in (struct.pack('<I',1048577),struct.pack('<I',0)):
@@ -169,6 +238,8 @@ class BundleIntegrityTests(unittest.TestCase):
     def test_model_manifest_geometry_and_source_pins_fail_closed(self):
         from tokenfold_select_runtime.ettin import inspect_bundle,PROFILE,LIMITS
         import hashlib
+        import os
+        import subprocess
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             config=dict(architectures=['ModernBertModel'],hidden_size=768,num_hidden_layers=22,max_position_embeddings=7999,vocab_size=50368)
@@ -178,10 +249,40 @@ class BundleIntegrityTests(unittest.TestCase):
                 (root/name).write_bytes(raw);pins[name]=dict(bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest())
             manifest=dict(kind='tokenfold-select-v3-ettin-joint-development-bundle-v1',profile=PROFILE,limits=LIMITS,base_model=dict(repository='cross-encoder/ettin-reranker-150m-v1',revision='025501c4e0f9bbeb4c5b198318e0089ff061cc14'),architecture='EttinJointGroupMeanNonlinear-v1',trained_group_cap=24,qualification=False,publication_authorized=False,revision=pins['model.safetensors']['sha256'],files=pins)
             raw=json.dumps(manifest).encode();(root/'ettin-manifest.json').write_bytes(raw);pin=hashlib.sha256(raw).hexdigest()
-            self.assertEqual(inspect_bundle(root,pin),manifest)
+            reads = []
+            open_path = Path.open
+            def record_read(path, *args, **kwargs):
+                if path.name in {'config.json', 'ettin-manifest.json'}:
+                    reads.append(path.name)
+                return open_path(path, *args, **kwargs)
+            with patch.object(Path, 'open', record_read):
+                self.assertEqual(inspect_bundle(root,pin),manifest)
+            self.assertCountEqual(reads, ['ettin-manifest.json', 'config.json'])
             with self.assertRaises(ValueError):inspect_bundle(root,'0'*64)
+            artifact = root / 'approved-python'
+            artifact.write_bytes(b'pinned fixture, not an executable')
+            source = Path(worker.__file__).resolve().parent
+            approval = root / 'approval.json'
+            approval.write_text(json.dumps(dict(
+                python_executable=str(artifact), python_sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
+                runtime_source=str(source), runtime_source_sha256=source_digest(), runtime_version=__version__,
+                bundle=str(root), manifest_sha256=pin, revision=manifest['revision'], device='cpu', precision='fp32',
+                approved_by='human', scratch_root=str(root), startup_timeout_ms=120000,
+                inference_timeout_ms=5000, cleanup_timeout_ms=1000,
+            )), encoding='utf8')
+            def verify():
+                return subprocess.run([sys.executable, '-B', '-m', 'tokenfold_select_runtime',
+                    'verify', str(approval)], cwd=source.parent, timeout=5, capture_output=True,
+                    text=True, env=dict(os.environ, TOKENFOLD_OFFLINE='1'))
+            verified = verify()
+            self.assertEqual(verified.returncode, 0, verified.stderr)
+            self.assertEqual(verified.stdout.strip(), 'Select approval pins verified; runtime not qualified.')
             (root/'model.safetensors').write_bytes(b'changed')
             with self.assertRaisesRegex(ValueError,'ettin_bundle_file_pin_mismatch'):inspect_bundle(root,pin)
+            refused = verify()
+            self.assertEqual(refused.returncode, 1)
+            self.assertEqual(refused.stdout, '')
+            self.assertEqual(refused.stderr.strip(), 'Select approval could not be verified.')
 
 
 class ProvisionBootstrapIsolationTests(unittest.TestCase):

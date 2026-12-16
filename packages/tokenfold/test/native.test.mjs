@@ -2,9 +2,21 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import * as tf from '../dist/index.js';
+import * as tf from '../dist/_legacy.js';
 import { native } from '../dist/native.js';
-import { runtimeFixture, waitFor, context } from './runtime-fixture.mjs';
+import { runtimeFixture, waitFor, context, assertWorkerReaped, windowsBirth } from './runtime-fixture.mjs';
+
+test('cleanup rejects a live worker but distinguishes a recycled Windows PID', t => {
+  if (process.platform === 'win32' && !process.env.TOKENFOLD_TEST_PYTHON) {
+    return t.skip('requires the Python worker fixture');
+  }
+  const birth = process.platform === 'win32' ? windowsBirth(process.pid) : '0';
+  assert.throws(() => assertWorkerReaped(`${process.pid}:${birth}`), /must be reaped/);
+  if (process.platform === 'win32') {
+    assertWorkerReaped(`${process.pid}:${BigInt(birth) - 1n}`);
+    assert.throws(() => assertWorkerReaped(`${process.pid}:0`));
+  }
+});
 
 test('started native Core work cancels through its token while event loop remains responsive', async () => {
   const n = native(), client = new n.NativeClient(undefined,32,5000), cancel = new n.NativeCancellation();
@@ -120,16 +132,31 @@ test('score waits do not occupy libuv; waiting abort does not kill active child;
   assert.equal((await client.fit(context(),{targetTokens:8,allowSelection:true})).selectionApplied,true);
   await client.close();
 });
+function assertOnlyHeldScore(root) {
+  assert.equal(readFileSync(join(root,'pids'),'utf8').trim().split('\n').length,1);
+  const trace=readFileSync(join(root,'trace'),'utf8').split(/\r?\n/);
+  assert.deepEqual(trace.filter(line=>line.includes(':score:')).map(line=>line.split(':score:')[1]),['hold']);
+}
 test('queue timeout and close wake waiters and reap the owned child', async t => {
   const fixture=runtimeFixture(t);if(!fixture)return;
   const {root,select}=fixture;
-  const client=new tf.Tokenfold({select,scoreWaitTimeoutMs:30});t.after(()=>client.close());
+  // Allow Windows to schedule the first ticket; the fake active scorer holds for 60 seconds.
+  const client=new tf.Tokenfold({select,scoreWaitTimeoutMs:1000});t.after(()=>client.close());
   const active=client.fit(context('hold'),{targetTokens:8,allowSelection:true});
-  const rejected=assert.rejects(active,e=>e instanceof tf.CancelledError||e instanceof tf.ClosedError);
-  await waitFor(()=>existsSync(join(root,'active')));
+  let finished;
+  const completion=active.then(result=>(finished={result}),error=>(finished={error}));
+  const marker=join(root,'active');
+  await waitFor(()=>existsSync(marker)||finished!==undefined);
+  assert.ok(existsSync(marker),
+    `first score finished before activation: ${finished?.error?.name??finished?.result?.reason??'no result'} (scorerAttempted=${finished?.result?.receipt.scorerAttempted??'unknown'})`);
   const timeout=await client.fit(context(),{targetTokens:8,allowSelection:true});
   assert.equal(timeout.reason,'scorer_queue_timeout');assert.equal(timeout.receipt.scorerAttempted,false);
-  await client.close();await rejected;
+  assert.equal(readFileSync(join(root,'active'),'utf8'),'hold','a queued timeout must not replace the active score');
+  await client.close();
+  const {error,result}=await completion;
+  assert.ok(error instanceof tf.CancelledError||error instanceof tf.ClosedError,
+    `active score must reject on close; received ${error?.name??result?.reason??'a completed fit'}`);
+  assertOnlyHeldScore(root);
 });
 test('shared provider fixtures retain order, unknown fields and original scorer projections', async t => {
   const f=runtimeFixture(t);if(!f)return;
@@ -169,7 +196,8 @@ test('close rejects an admitted waiting score and concurrent cold warmups own on
   proto.begin=async function(...args){const result=await begin.apply(this,args);if(JSON.parse(result.action).action==='score')admitted=true;return result;};
   let waiting;
   try {waiting=client.fit(context(),{targetTokens:8,allowSelection:true});await waitFor(()=>admitted);}finally{proto.begin=begin;}
-  // Close signals cancellation before asynchronous dispatcher shutdown can win the race.
-  const waitingRejected=assert.rejects(waiting,e=>e instanceof tf.CancelledError||e instanceof tf.ClosedError);
+  // Closing the dispatcher precedes cancelling the sessions admitted to its queue.
+  const waitingRejected=assert.rejects(waiting,tf.ClosedError);
   await client.close();await waitingRejected;await activeRejected;
+  assertOnlyHeldScore(f.root);
 });

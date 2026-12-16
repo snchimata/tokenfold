@@ -1,0 +1,27 @@
+{
+  "claude_code_version": "2.1.178",
+  "model": "claude-sonnet-4-6",
+  "window": 100000,
+  "boundary_input": 66986,
+  "recorded_windows_loopback": {
+    "below_boundary": {
+      "original_input": 66985,
+      "direct": { "request_bytes": 52897, "provider_input": 66985, "compactions": [] },
+      "uncompressed": { "request_bytes": 38975, "provider_input": 63504, "compactions": [] }
+    },
+    "at_boundary": {
+      "original_input": 66986,
+      "direct": {
+        "request_bytes": 52897,
+        "provider_input": 66986,
+        "compactions": [{ "pre_tokens": 67000, "user_turn": 2 }]
+      },
+      "uncompressed": {
+        "request_bytes": 38975,
+        "provider_input": 63505,
+        "compactions": [{ "pre_tokens": 67000, "user_turn": 2 }]
+      },
+      "provider": { "request_bytes": 38975, "provider_input": 63505, "compactions": [] }
+    }
+  }
+}

@@ -13,16 +13,37 @@ categories = ["command-line-utilities", "compression"]
 name = "tokenfold"
 path = "src/main.rs"
 
+[features]
+docs = ["dep:roxmltree", "dep:zip"]
+image-resize = ["dep:base64", "dep:tokenfold-image", "tokenfold-image/image-resize"]
+html = ["tokenfold-adapters/html"]
+
 [dependencies]
-tokenfold-adapters = { version = "0.6.2", path = "../tokenfold-adapters" }
-tokenfold-core = { version = "0.6.2", path = "../tokenfold-core" }
-tokenfold-output = { version = "0.6.2", path = "../tokenfold-output" }
-tokenfold-learn = { version = "0.6.2", path = "../tokenfold-learn" }
-tokenfold-rag = { version = "0.6.2", path = "../tokenfold-rag" }
+roxmltree = { version = "0.21.3", optional = true }
+zip = { version = "9.9", optional = true, default-features = false, features = ["deflate-flate2-zlib-rs"] }
+base64 = { version = "0.22.1", optional = true }
+tokenfold-image = { version = "0.7.0", path = "../tokenfold-image", optional = true }
+tokenfold-adapters = { version = "0.7.0", path = "../tokenfold-adapters", features = ["mcp"] }
+tokenfold-core = { version = "0.7.0", path = "../tokenfold-core", features = ["proxy-config"] }
+tokenfold-output = { version = "0.7.0", path = "../tokenfold-output" }
+tokenfold-learn = { version = "0.7.0", path = "../tokenfold-learn" }
 clap = { workspace = true }
+ctrlc = { version = "3.5", features = ["termination"] }
+getrandom = "0.3"
+http = "1"
+httparse = "1.10"
+semver = "1"
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 toml = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs", "termios", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_Globalization", "Win32_System_Com", "Win32_UI_Shell"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+tiny_http = "0.12"
+ureq = { version = "3", default-features = false }

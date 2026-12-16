@@ -1,0 +1,8 @@
+{
+  "name": "tokenfold-agent-hooks",
+  "version": "0.1.0",
+  "author": {
+    "name": "Tokenfold"
+  },
+  "description": "Start an already enabled Tokenfold Claude user service on Linux."
+}

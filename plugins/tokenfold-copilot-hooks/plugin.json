@@ -1,0 +1,6 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "tokenfold-copilot-hooks",
+  "description": "Start an already enabled standalone Tokenfold user service on Linux.",
+  "version": "0.1.0"
+}

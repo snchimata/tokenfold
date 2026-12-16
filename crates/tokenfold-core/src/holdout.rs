@@ -72,6 +72,22 @@ pub fn assign(session_id: &str, experiment_enabled: bool) -> Assignment {
     }
 }
 
+/// Select a control fraction for a configured experiment. Reversing the roll puts
+/// the legacy parity bit first, so a 50% split agrees with [`assign`].
+pub fn assign_fraction(session_id: &str, control_fraction: f64) -> Option<Arm> {
+    if session_id.trim().is_empty() || !(0.0..=1.0).contains(&control_fraction) {
+        return None;
+    }
+    // Use 53 bits so even the largest roll is strictly below one.
+    let bucket = session_hash(session_id).reverse_bits() >> 11;
+    let fraction = bucket as f64 / ((1_u64 << 53) as f64);
+    Some(if fraction < control_fraction {
+        Arm::Control
+    } else {
+        Arm::Treatment
+    })
+}
+
 /// Why a shaped output was not applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShapeRejection {
@@ -195,6 +211,27 @@ pub fn measure(original: &[u8], shaped: &[u8]) -> Delta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_holdout_is_nested_stable_and_preserves_the_half_split() {
+        for fraction in [-0.1, 1.01, f64::NAN, f64::INFINITY] {
+            assert_eq!(assign_fraction("one", fraction), None);
+        }
+        assert_eq!(assign_fraction(" ", 0.5), None);
+        let mut controls = 0;
+        for id in 0..1024 {
+            let key = format!("session-{id}");
+            assert_eq!(assign_fraction(&key, 0.0), Some(Arm::Treatment));
+            assert_eq!(assign_fraction(&key, 1.0), Some(Arm::Control));
+            let half = assign(&key, true).arm;
+            assert_eq!(assign_fraction(&key, 0.5), Some(half));
+            if assign_fraction(&key, 0.25) == Some(Arm::Control) {
+                controls += 1;
+                assert_eq!(half, Arm::Control);
+            }
+        }
+        assert!((230..280).contains(&controls));
+    }
 
     #[test]
     fn json_pointer_protects_the_value_not_merely_its_field_name() {

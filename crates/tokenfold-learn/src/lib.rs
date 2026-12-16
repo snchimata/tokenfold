@@ -105,6 +105,7 @@ mod tests {
             savings_pct,
             bypass_reason: None,
             project_hash: None,
+            ..LedgerRecord::default()
         }
     }
 

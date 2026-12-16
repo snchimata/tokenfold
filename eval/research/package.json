@@ -2,6 +2,6 @@
   "name": "tokenfold-research",
   "private": true,
   "dependencies": {
-    "@toon-format/cli": "4.1.1"
+    "@toon-format/cli": "4.4.0"
   }
 }

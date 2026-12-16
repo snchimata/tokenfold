@@ -95,6 +95,10 @@ pub fn render_verdict(
             report.savings_pct,
             thousands(target)
         )),
+        (Some(target), Some(tokenfold_core::report::BudgetStatus::BestEffort)) if !report.estimator.is_exact => colors.yellow(&format!(
+            "UNVERIFIED budget: {t}{orig} \u{2192} {t}{comp} local tokens (target {}); estimate only",
+            thousands(target)
+        )),
         (Some(target), Some(tokenfold_core::report::BudgetStatus::BestEffort)) => colors.yellow(&format!(
             "OVER budget: {t}{orig} \u{2192} {t}{comp} est. tokens ({:.1}% reduction, target {}) ~ best effort (target not fully reached)",
             report.savings_pct,

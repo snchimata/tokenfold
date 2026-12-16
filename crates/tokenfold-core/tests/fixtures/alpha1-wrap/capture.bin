@@ -1,0 +1,14 @@
+test legacy_case_000 ... ok
+test legacy_case_001 ... ok
+test legacy_case_002 ... ok
+test legacy_case_003 ... ok
+test legacy_case_004 ... ok
+test legacy_case_005 ... ok
+... [tokenfold: truncated 86 more lines]
+test legacy_case_092 ... ok
+test legacy_case_093 ... ok
+test legacy_case_094 ... ok
+test legacy_case_095 ... ok
+test legacy_final_雪 ... FAILED
+test result: FAILED. 96 passed; 1 failed
+[tokenfold:retrieve hash=d494d1b3508748a064940b20753a2e7c6c25eebb8e96ddb8c2d0850373fdd2ec alg=sha256 namespace=team alpha bytes=draft bytes=2762 ttl=86400]

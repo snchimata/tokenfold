@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 556" width="1200" height="556" role="img" aria-labelledby="title desc">
+<title id="title">Tokenfold used fewer tokens in six matched workload totals</title>
+<desc id="desc">Offline replay. Relative to matched Headroom, Claude public, mixed and paths used 28.1%, 12.3% and 26.8% fewer tokens. Codex used 2.8%, 4.5% and 3.2% fewer. Claude excludes Headroom-specific overhead.</desc>
+<rect width="1200" height="556" rx="24" fill="#0d2030"/>
+<g font-family="Arial, Helvetica, sans-serif" fill="#fff">
+<text x="44" y="59" font-size="36" font-weight="700">Fewer input tokens on all six workload totals</text>
+<text x="44" y="101" fill="#b5cdda" font-size="24">Matched replay   /   324 requests   /   o200k_base   /   offline</text>
+<g font-size="23" fill="#b5cdda"><text x="44" y="160">Route</text><text x="198" y="160">Workload</text><text x="494" y="160" text-anchor="end">Headroom*</text><text x="651" y="160" text-anchor="end">Tokenfold</text><text x="710" y="160">Reduction vs. Headroom</text></g>
+<path d="M44 176H1156M44 331H1156M44 485H1156" stroke="#3c5666"/>
+<g font-size="26">
+<g transform="translate(0 214)"><text x="44" font-weight="700">Claude</text><text x="198">Public</text><text x="494" text-anchor="end" fill="#cfdfed">9,964</text><text x="651" text-anchor="end">7,160</text><rect x="710" y="-18" width="338" height="18" rx="5" fill="#59e2bf"/><text x="1156" text-anchor="end" fill="#59e2bf" font-weight="700">28.1%</text></g>
+<g transform="translate(0 263)"><text x="44" font-weight="700"></text><text x="198">Mixed</text><text x="494" text-anchor="end" fill="#cfdfed">28,325</text><text x="651" text-anchor="end">24,851</text><rect x="710" y="-18" width="147" height="18" rx="5" fill="#59e2bf"/><text x="1156" text-anchor="end" fill="#59e2bf" font-weight="700">12.3%</text></g>
+<g transform="translate(0 312)"><text x="44" font-weight="700"></text><text x="198">Paths</text><text x="494" text-anchor="end" fill="#cfdfed">13,247</text><text x="651" text-anchor="end">9,701</text><rect x="710" y="-18" width="321" height="18" rx="5" fill="#59e2bf"/><text x="1156" text-anchor="end" fill="#59e2bf" font-weight="700">26.8%</text></g>
+<g transform="translate(0 369)"><text x="44" font-weight="700">Codex</text><text x="198">Public</text><text x="494" text-anchor="end" fill="#cfdfed">7,313</text><text x="651" text-anchor="end">7,106</text><rect x="710" y="-18" width="34" height="18" rx="5" fill="#59e2bf"/><text x="1156" text-anchor="end" fill="#59e2bf" font-weight="700">2.8%</text></g>
+<g transform="translate(0 418)"><text x="44" font-weight="700"></text><text x="198">Mixed</text><text x="494" text-anchor="end" fill="#cfdfed">25,712</text><text x="651" text-anchor="end">24,563</text><rect x="710" y="-18" width="54" height="18" rx="5" fill="#59e2bf"/><text x="1156" text-anchor="end" fill="#59e2bf" font-weight="700">4.5%</text></g>
+<g transform="translate(0 467)"><text x="44" font-weight="700"></text><text x="198">Paths</text><text x="494" text-anchor="end" fill="#cfdfed">9,878</text><text x="651" text-anchor="end">9,557</text><rect x="710" y="-18" width="39" height="18" rx="5" fill="#59e2bf"/><text x="1156" text-anchor="end" fill="#59e2bf" font-weight="700">3.2%</text></g>
+</g>
+<text x="44" y="527" font-size="22" fill="#cfdfed">* Claude excludes Headroom's retrieval tool and cache marker. Codex uses captured bodies as sent.</text>
+</g>
+</svg>

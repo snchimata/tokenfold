@@ -1,5 +1,7 @@
 # Evaluation harnesses
 
+For recoverable JSON pruning, see the [executable pilot](pruning_protocol.md).
+
 ## ContextDoctor (experimental)
 
 Compare a recorded baseline and **one** context transformation by independently
@@ -149,13 +151,55 @@ python eval/contextdoctor.py import-legacy --manifest experiment.json --records 
 ```
 
 The importer preserves the original JSONL bytes and every measurement. It groups
-experiments/models before using the unchanged legacy paired helpers, so unrelated
+experiments/models before using the legacy paired helpers, so unrelated
 experiments cannot pair. The only admitted legacy trial mapping is the predeclared
 `s<seed>-a<attempt>` schedule ID. Experiment, model, policy hash and snapshot gaps
-are explicit. Unclassified cost observations retain their amounts without
+are explicit, including a whole omitted trial, repeated arm or unresolved outcome.
+The paired runner also checks run and model identity, rejects mixed policies per
+arm under `--records --gate`, and compares the failure ceiling to the exact
+counts rather than the rounded rate. With `--run-offline --gate` the summary
+still covers all pairs, but each policy, ratio and observation contrast
+must independently pass the ceiling and have raw successes. Missing CLI
+results or an unavailable requested observation arm fail the gate. The offline
+dummy scorer tests the harness, not model accuracy.
+
+Unclassified cost observations retain their amounts without
 inventing a currency or basis. Legacy success labels cannot become independent
 receipts or a complete economics ledger: this import is diagnostic-only, even if
 legacy pairing looks favorable. Original benchmark artifacts are never rewritten.
+
+### Public-set accuracy diagnostic
+
+Run separately for **each** default compressor, dataset and model. Freeze the
+task sample, policy hashes, verifier, model pins and one trial per task before
+inference. Use distinct task snapshots. Keep no-ops in the denominator.
+
+```sh
+python eval/accuracy.py experiment.json paired-records.jsonl observations.jsonl
+```
+
+The first two inputs follow the legacy import above. The last is a JSONL
+export from the same run with one row per task, for example
+`{"case":"q1","baseline":true,"candidate":false,"changed":true}`.
+The first two booleans are success labels; `changed` reports whether the
+candidate actually changed the payload. Preserve the underlying wire evidence:
+the script checks identities and outcomes, not the truth of activation labels.
+
+For QA datasets, optionally include a boolean `unanswerable` on **every** row,
+based on the reference, not the model response. The additional
+`by_reported_answerability` breakdown exposes regressions on missing answers
+that gains on answerable questions can mask. Each populated group retains
+no-ops and reports its own nominal interval, not a simultaneous guarantee.
+These labels are self-reported and do not change the overall result.
+
+The report includes content hashes and an active sample floor of 100 tasks.
+It subtracts the 97.5% Wilson interval for losses from the 97.5% Wilson
+interval for gains, using all pairs as denominator. The resulting nominal
+95% interval is for **one contrast**, in fractions, including uncertainty
+when both counts are zero. Compare its lower endpoint to −0.02 separately
+from sample coverage. This diagnostic cannot establish independence, power,
+multiplicity control across compressors, billing, or GA readiness.
+Exit zero means consistent inputs, not that accuracy passed.
 
 ### Explicit execution and approvals
 
@@ -201,6 +245,16 @@ before supplying the approval. `implementation_hash()` binds all three modules;
 model. A changed implementation, schedule, manifest, image, executable or cap needs
 a new approval. There is no automatic approval, retry, resume or provider switch.
 
+The current local executor is diagnostic only: it compares final answer text
+but does not produce independent per-task safety evidence. It rejects
+`analysis.mode: claim` before dispatch. Offline validation and analysis of
+independently recorded bundles are unchanged.
+
+The runner hash-checks and copies a referenced method-review receipt and any
+bound supporting review or price evidence into the private output bundle.
+Missing optional evidence is not inferred, and staging evidence does not
+approve a method or qualify a result.
+
 The current local executor is deliberately narrow:
 
 - Immutable **text** snapshots; each task's snapshot equals its source hash.
@@ -224,8 +278,27 @@ The current local executor is deliberately narrow:
 - Identity or the existing Tokenfold CLI only. `tokenfold_argv` starts with an
   absolute executable, `compress`, `-`; supported option/value pairs are
   `--format`, `--target-tokens`, `--preset`, `--encoding`. Its canonical digest
-  must equal the arm config hash. The real stderr compression receipt (supported
-  versions 1.0/2.0) is preserved; bypass is fallback, not successful compression.
+  must equal the arm config hash. The real stderr compression receipt (version
+  1.0 or additive 2.x) is preserved; bypass is fallback, not successful compression.
+  In claim mode, an applied Tokenfold treatment requires different input and
+  output hashes and a bound compression receipt with explicit lossless fidelity,
+  compressed status and no bypass, pruning or retrieval. Missing or inconsistent
+  evidence blocks the claim; legacy diagnostics remain readable.
+  For per-compressor qualification, use an identity baseline and exactly one
+  candidate `--compressors` value: `json_minify`, `json_field_fold`, or
+  `log_field_fold`. Set an explicit `--format json` for the JSON compressors
+  or `--format command` or `--format text` for log folding. Column folding
+  requires `--representation folded` and must emit a new column frame;
+  whitespace-only minification does not count as column-fold exposure.
+  For isolated JSON minification, the runner and claim importer independently
+  verify the output digest against the original with only whitespace outside
+  strings removed. Key order, number spelling and escapes must match exactly.
+  Log folding must introduce a native log frame whose templates and captures
+  reproduce every source byte. The runner and offline claim
+  importer check that a changed payload identifies only that compressor
+  as applied in a lossless receipt. A no-op stays a no-op; redaction is never
+  attributed to the compressor. This does not enable an experimental transform,
+  attempt the legacy dictionary path, or replace held-out task evidence.
   Pruning/retrieval, required-group/Select execution and arbitrary transforms need
   separately admitted adapters; they are refused rather than silently losing
   recovery semantics. Recorded external evidence is still supported.
@@ -359,13 +432,21 @@ therefore remain blocked; keep the experimental capability small.
 `no_effect`, and conditionally `beneficial_for_declared_scope`. Observed losses and
 safety violations are never erased by gains or lower token counts. Separate
 `quality_gate`, `economics_gate`, `evidence_complete`, and `claim_blockers` expose
-why a favorable point estimate is insufficient.
+why a favorable point estimate is insufficient. A `quality_gate` pass requires
+qualifying held-out pairs, verified changed treatment, complete declared operation
+records, and reviewed bounds within the frozen thresholds. Missing prices or
+billing evidence can block an economics claim without invalidating quality evidence.
+An identity arm cannot report an applied transformation or changed context bytes;
+contradictory recorded episodes are invalid, regardless of verifier status.
 
 Claim mode requires held-out provenance, sufficient predeclared independent tasks
 and trials, lawful exposure/selection, complete comparable single-basis economics,
 healthy independent verification, actual changed treatment, no observed losses or
 safety violations, positive nondegenerate task-cluster cost improvement intervals,
-and a supported independently reviewed policy. The only supported conservative
+and a supported independently reviewed policy. Tasks with identical source, prompt,
+and snapshot hashes cannot count as independent by using different IDs; record
+repeats as trials under one task. Distinct hashes do not prove independence.
+The only supported conservative
 quality-bound policy is `task_hoeffding_bonferroni`: task-level success/loss rates,
 Hoeffding bounds with Bonferroni allocation, success-delta lower bound and CFR
 upper bound compared with the frozen noninferiority margin/regression ceiling.
@@ -374,7 +455,10 @@ universal threshold or inferred sample-size justification.
 
 A `contextdoctor.method_review` artifact contains `schema_version`, `kind`,
 `analysis_hash`, `method`, `independent`, `approved`, `reviewer`, `evidence_hash`.
-Its analysis hash excludes only `review_hash`. A declaration/hashing mechanism
+Its analysis hash excludes only `review_hash`. Bind `evidence_hash` to a nonempty
+supporting artifact in `bindings.artifacts`. Missing or empty evidence blocks
+both claim gates (`missing_method_review_evidence`) even when the diagnostic
+bounds pass. A digest mismatch invalidates the input. A declaration/hashing mechanism
 cannot authenticate the reviewer, task independence, representative sampling or
 true independence. Obtain those reviews outside the tool before interpreting a
 claim gate. Passing it is not Select qualification or a release waiver.
@@ -418,3 +502,28 @@ escape test also passed; three Windows symlink cases remained skipped for lack
 of symlink privileges. This does not qualify arbitrary hostile host processes or
 all Windows filesystem races. Hosted CI separately tests offline contracts on
 Windows/Linux with Python 3.9 and 3.12; it does not run providers or Docker.
+
+## Reproducible latency measurements
+
+After building the release proxy, run
+`python eval/research/measure_proxy_compression_cap.py target/release/tokenfold-proxy --route-matrix --samples 21`.
+The main Linux job runs this inside a loopback-only network namespace. Each
+JSON line reports one of four provider POST routes at 1 KB, 100 KB, 1 MB or
+10 MB (decimal). A direct and a proxied warmup precede alternating paired
+requests. Both clients start fresh connections; the proxy can pool upstream.
+The direct baseline includes a threaded local HTTP server. Overhead is the
+median and nearest-rank p95 of paired differences, which can be negative.
+Linux RSS is the process high-water mark **so far**, not per-request allocation.
+The matrix requires the exact expected tool-result rewrite at 1 KB and 100 KB,
+and byte-identical oversized passthrough at 1 MB and 10 MB. The Gemini leg
+uses an explicit Gemini route, a synthetic credential and a separate stable
+session per size. Its warm samples replay the same request. The other three
+routes minify JSON inside a string; Gemini minifies the response object.
+An unmarked or otherwise unexpected decision fails the measurement.
+This does not measure provider latency or qualify live sessions.
+
+`python benchmarks/check_seeded.py` verifies the exact-tokenizer smoke report
+against a replay and a different seed. `python benchmarks/run --seed 42`
+prints the counters, savings, timings and allocation data. The smoke profile
+is not a replacement for the separate thresholds in
+`crates/tokenfold-core/benches/THRESHOLDS.toml`.

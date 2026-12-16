@@ -5,3 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Lossless image metadata stripping and optional bounded downscaling for Tokenfold"
+
+[features]
+image-resize = ["dep:image"]
+
+[dependencies]
+image = { version = "0.25.10", optional = true, default-features = false, features = ["png", "jpeg"] }

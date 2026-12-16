@@ -1,0 +1,8 @@
+{
+  "name": "Tokenfold Linux",
+  "build": { "dockerfile": "Dockerfile" },
+  "containerUser": "developer",
+  "remoteUser": "developer",
+  "updateRemoteUserUID": true,
+  "postCreateCommand": ["python", ".devcontainer/check.py"]
+}

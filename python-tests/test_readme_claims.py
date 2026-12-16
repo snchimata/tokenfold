@@ -1,8 +1,8 @@
 """Keeps README.md's fixture-backed compression claim honest.
 
-The README publishes the exact token counts the bundled API-response fixture
-compresses to. Fixture edits and transform changes both move that number, so this
-test re-measures it with the installed binding and fails on drift. It skips when
+The README publishes the exact token counts of the historical low-level API
+response example. This test re-measures the historical mode with the installed
+binding and fails on drift. It skips when
 the repository files are absent (e.g. a wheel-only test run), because then there
 is no claim to check.
 """
@@ -14,15 +14,16 @@ from pathlib import Path
 
 import pytest
 
-from tokenfold import lowlevel as tokenfold
+from tokenfold import _legacy_lowlevel as tokenfold
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 README = REPO_ROOT / "README.md"
+HISTORY = REPO_ROOT / "docs/benchmarks/history.md"
 FIXTURE = REPO_ROOT / "examples" / "api_response.json"
 METRICS = REPO_ROOT / "tests" / "fixtures" / "readme_metrics.json"
 
 CLAIM = re.compile(
-    r"The bundled (\d+)-record API response reports ([\d,]+)\D+([\d,]+) tokens,\s+"
+    r"the bundled (\d+)-record API response fell from ([\d,]+)\s+to\s+([\d,]+) tokens,\s+"
     r"a \*\*([\d.]+)%",
 )
 
@@ -30,7 +31,7 @@ CLAIM = re.compile(
 def test_readme_fixture_claim_matches_measurement():
     if not (README.is_file() and FIXTURE.is_file()):
         pytest.skip("repository files not present; nothing to check")
-    match = CLAIM.search(README.read_text(encoding="utf-8"))
+    match = CLAIM.search(HISTORY.read_text(encoding="utf-8"))
     assert match is not None, "README fixture claim is missing"
 
     source = FIXTURE.read_text(encoding="utf-8")
@@ -50,7 +51,7 @@ def test_readme_fixture_claim_matches_measurement():
     }
     assert claimed == measured, (
         f"README claim {claimed} no longer matches measurement {measured}; "
-        "update README.md (and re-run examples/quickstart.ipynb) in this change"
+        "update docs/benchmarks/history.md (and re-run examples/quickstart.ipynb) in this change"
     )
     manifest = json.loads(METRICS.read_text(encoding="utf-8"))
     provenance = manifest["compression"]["api_responses"]
@@ -69,7 +70,7 @@ INCIDENT_ROW = re.compile(
 def test_readme_incident_table_matches_measurement(tmp_path):
     if not (README.is_file() and INCIDENT_FIXTURE.is_file()):
         pytest.skip("repository files not present; nothing to check")
-    claimed = INCIDENT_ROW.findall(README.read_text(encoding="utf-8"))
+    claimed = INCIDENT_ROW.findall((REPO_ROOT / "docs/compression-guide.md").read_text(encoding="utf-8"))
     assert claimed, "README incident-feed table is missing"
 
     source = INCIDENT_FIXTURE.read_text(encoding="utf-8")
@@ -95,7 +96,7 @@ def test_readme_incident_table_matches_measurement(tmp_path):
         )
     assert claimed == measured, (
         f"README incident-feed table {claimed} no longer matches measurement {measured}; "
-        "update README.md (and re-run examples/quickstart.ipynb) in this change"
+        "update docs/benchmarks/history.md (and re-run examples/quickstart.ipynb) in this change"
     )
 
 
@@ -103,17 +104,24 @@ def test_every_headline_metric_has_versioned_provenance():
     if not README.is_file():
         pytest.skip("repository files not present; nothing to check")
     manifest = json.loads(METRICS.read_text(encoding="utf-8"))
-    readme = README.read_text(encoding="utf-8")
+    readme = HISTORY.read_text(encoding="utf-8")
     compression = manifest["compression"]
-    for name in ("search_rag",):
-        assert f"{compression[name]['reduction_pct']:.1f}% fewer tokens" in readme
-    tool_schema_pct = compression["tool_schemas"]["reduction_pct"]
-    api_response_pct = compression["api_responses"]["reduction_pct"]
-    assert (
-        f"**{tool_schema_pct:.1f}-{api_response_pct:.1f}% on two fixtures, lossless**"
-        in readme
-    )
-    historical = compression["repetitive_json"]["reduction_pct"]
+    for name, build in (("native_json", "native"), ("search_rag", "native"), ("api_responses", "legacy")):
+        row = compression[name]
+        assert row["build"] == build
+        pins = manifest["measurement_builds"][build]
+        assert re.fullmatch("[a-f0-9]{40}", pins["source_commit"])
+        assert re.fullmatch("[a-f0-9]{64}", pins["cargo_lock_sha256"])
+        assert pins["tokenizer"] == "tiktoken-rs 0.7.0 / o200k_base"
+        assert pins["environment"] and pins["build"] == "cargo build --release --locked -p tokenfold-cli"
+        assert hashlib.sha256((REPO_ROOT / row["fixture"]).read_bytes()).hexdigest() == row["sha256"]
+        assert round(100 * (1 - row["compressed_tokens"] / row["original_tokens"]), 1) == row["reduction_pct"]
+    native = compression["native_json"]
+    assert f"**{native['reduction_pct']:.1f}% fewer local tokens**" in readme
+    assert f"{native['original_tokens']:,} -> {native['compressed_tokens']:,}; whitespace only" in readme
+    assert f"{compression['search_rag']['reduction_pct']:.1f}% fewer tokens" in readme
+    assert f"**{compression['api_responses']['reduction_pct']:.1f}% on the API response, lossless**" in readme
+    historical = manifest["historical_unreproduced"]["repetitive_json"]["reduction_pct"]
     assert f"historical **{historical:.1f}%** result" in readme
     for budget, values in manifest["select"]["budgets"].items():
         ratio = str(int(float(budget) * 100))
@@ -148,7 +156,7 @@ def test_provider_comparison_matches_checked_in_report():
     assert sum(row["headroom"]["json_value_equal"] for row in report["files"]) == manifest[
         "headroom_value_equal"
     ]
-    readme = README.read_text(encoding="utf-8")
+    readme = HISTORY.read_text(encoding="utf-8")
     assert (
         f"| Six-fixture corpus | {manifest['original_tokens']:,} | "
         f"**{manifest['tokenfold_tokens']:,} (33.3% saved)** | "
@@ -167,7 +175,7 @@ def test_toon_comparison_matches_checked_in_report():
     assert totals["tokenfold"]["tokens"] == manifest["tokenfold_tokens"]
     assert totals["toon"]["tokens"] == manifest["toon_tokens"]
     assert totals["tokenfold"]["wins_vs_toon"] == manifest["tokenfold_wins"]
-    readme = README.read_text(encoding="utf-8")
+    readme = HISTORY.read_text(encoding="utf-8")
     assert (
         f"| **Tokenfold JSON** | **{manifest['tokenfold_tokens']:,}** | "
         "**21.3% fewer** |"

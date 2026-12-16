@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 456" role="img" aria-labelledby="title desc">
+  <title id="title">Same two requests, fewer repeated words</title>
+  <desc id="desc">The two excerpts repeat the same field names. With one shared template, 0042 has status 200 and takes 31 milliseconds. Request 0043 has status 429 and takes 38 milliseconds.</desc>
+  <rect width="1200" height="456" rx="24" fill="#0c1e30"/>
+  <g font-family="Arial, sans-serif" fill="#f3faff">
+    <text x="44" y="57" font-size="32" font-weight="bold">Before: labels on every line</text>
+    <g font-family="Consolas, monospace" font-size="27" fill="#b7cadc">
+      <text x="44" y="111">request=<tspan fill="#fff">0042</tspan>   status=<tspan fill="#fff">200</tspan>   duration_ms=<tspan fill="#fff">31</tspan></text>
+      <text x="44" y="154">request=<tspan fill="#ffce82">0043</tspan>   status=<tspan fill="#ffce82">429</tspan>   duration_ms=<tspan fill="#ffce82">38</tspan></text>
+    </g>
+    <path d="M44 185H1156" stroke="#365368"/>
+    <text x="44" y="236" font-size="32" font-weight="bold" fill="#75f5d6">After: one set of labels for every request</text>
+    <rect x="44" y="345" width="1112" height="52" rx="9" fill="#3a3027"/>
+    <g font-size="25" fill="#bacfe0">
+      <text x="64" y="281">Request ID</text><text x="313" y="281">Status</text><text x="531" y="281">Duration</text><text x="792" y="281">What it means</text>
+    </g>
+    <g font-size="28">
+      <text x="64" y="326">0042</text><text x="313" y="326">200</text><text x="531" y="326">31 ms</text><text x="792" y="326">Success</text>
+      <g fill="#ffce82" font-weight="bold">
+        <text x="64" y="381">0043</text><text x="313" y="381">429</text><text x="531" y="381">38 ms</text><text x="792" y="381">Rate limited</text>
+      </g>
+    </g>
+    <text x="44" y="433" fill="#b7cadc" font-size="22">Illustration of 2 entries. The full 8-line log went from 144 to 102 tokens.</text>
+  </g>
+</svg>

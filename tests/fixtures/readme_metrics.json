@@ -1,20 +1,67 @@
 {
   "schema_version": 1,
   "repository_commit": "eabbf63805e137fc4c7a8b74e5f02aef4fb842b7",
+  "measurement_builds": {
+    "native": {
+      "source_commit": "d6a4050311576b184c739c1c02da45d91e634a68",
+      "cargo_lock_sha256": "37ea0e80e42652c21b7f3ece1dfc20bc8491e9e95446cfc605cf484a9f9ac341",
+      "tokenizer": "tiktoken-rs 0.7.0 / o200k_base",
+      "environment": "Rust 1.98, default features, LF checkout, no user or project overrides, analytics off; measured on Windows x86_64",
+      "build": "cargo build --release --locked -p tokenfold-cli"
+    },
+    "legacy": {
+      "source_commit": "ba49d48de2f233d8725d2570720009fd46b1e233",
+      "cargo_lock_sha256": "05258de6f0badd9ad76e19f8a6f119e4692dd954379d1a8feb84c2ef75975bea",
+      "tokenizer": "tiktoken-rs 0.7.0 / o200k_base",
+      "environment": "Rust 1.98, default features, LF checkout, no user or project overrides, analytics off; measured on Windows x86_64",
+      "build": "cargo build --release --locked -p tokenfold-cli"
+    }
+  },
   "compression": {
+    "native_json": {
+      "reduction_pct": 37.9,
+      "fixture": "examples/api_response.json",
+      "sha256": "91653e687b399362c766760a69bc260c8ef0a1e805825c71602f968cd1c6ef27",
+      "build": "native",
+      "original_tokens": 3812,
+      "compressed_tokens": 2366,
+      "command": "target/release/tokenfold inspect examples/api_response.json --format json --receipt-format json"
+    },
     "search_rag": {
       "reduction_pct": 96.3,
       "fixture": "examples/max_showcase.json",
       "sha256": "96a78d9f0be391196db641e62324956c7efa0a60414c1d3236c2ebd78ddae633",
-      "command": "python examples/lossy_pruning.py"
+      "command": "target/release/tokenfold inspect examples/max_showcase.json --format json --receipt-format json --prune --keep-ratio 0.02",
+      "build": "native",
+      "original_tokens": 304032,
+      "compressed_tokens": 11365
     },
-    "repetitive_json": { "reduction_pct": 67.6, "source": "CHANGELOG.md benchmark record" },
     "api_responses": {
       "reduction_pct": 63.9,
       "fixture": "examples/api_response.json",
-      "sha256": "91653e687b399362c766760a69bc260c8ef0a1e805825c71602f968cd1c6ef27"
+      "sha256": "91653e687b399362c766760a69bc260c8ef0a1e805825c71602f968cd1c6ef27",
+      "build": "legacy",
+      "original_tokens": 3812,
+      "compressed_tokens": 1376,
+      "command": "target/release/tokenfold inspect examples/api_response.json --format json --receipt-format json"
+    }
+  },
+  "historical_unreproduced": {
+    "repetitive_json": {
+      "reduction_pct": 67.6,
+      "source": "CHANGELOG.md benchmark record",
+      "gap": "Missing original 50-record fixture and command."
     },
-    "tool_schemas": { "reduction_pct": 45.6, "source": "crates/tokenfold-core/benches/compression_bench.rs" }
+    "tool_schemas": {
+      "reduction_pct": 45.6,
+      "source": "crates/tokenfold-core/benches/compression_bench.rs",
+      "gap": "Original measurement inputs not confirmed. Do not infer a range from this value.",
+      "comparison_build": "legacy",
+      "generator": "structured_json_fixture(1_800_000)",
+      "generator_file_sha256": "5e42f838fdf0642d2a17a7a336d50de79ca86bf846ebddce437832d212079367",
+      "generated_sha256": "26e6a94af155247a5c2e32926ab344ee4e43e531277f28a34fe86b52dcb05db6",
+      "comparison": "0.6.2 inspect --format json: 794089 -> 108202 (86.4%), not verification of the original benchmark."
+    }
   },
   "provider_comparison": {
     "source": "eval/research/provider_results.json",

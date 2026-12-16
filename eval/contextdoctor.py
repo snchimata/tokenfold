@@ -6,6 +6,7 @@ import argparse
 from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation, localcontext, ROUND_HALF_EVEN
 import hashlib
+import io
 import json
 from pathlib import Path, PureWindowsPath
 import random
@@ -100,6 +101,155 @@ def parse_json(raw):
         return json.loads(raw, object_pairs_hook=_pairs, parse_float=_not_integer, parse_constant=_not_integer)
     except (json.JSONDecodeError, UnicodeError, RecursionError) as exc:
         raise ContractError("invalid JSON") from exc
+
+
+def tokenfold_receipt(receipt_bytes):
+    try:
+        receipt = json.loads(receipt_bytes, object_pairs_hook=_pairs, parse_float=str, parse_constant=_not_integer)
+    except (json.JSONDecodeError, UnicodeError, RecursionError) as exc:
+        raise ContractError("missing Tokenfold receipt") from exc
+    require(isinstance(receipt, dict), "unsupported Tokenfold receipt")
+    version = receipt.get("schema_version")
+    require(isinstance(version, str) and (version == "1.0" or re.fullmatch(r"2\.[0-9]+", version))
+            and receipt.get("status") in ("compressed", "passthrough"), "unsupported Tokenfold receipt")
+    require(receipt.get("fidelity") in (None, "lossless"), "non-lossless Tokenfold evidence is not supported")
+    return receipt
+
+
+def minified_hash(source):
+    # Parsing validates the input, but reserialization would change escapes and numbers.
+    try:
+        json.loads(source.decode("utf-8"), object_pairs_hook=_pairs, parse_constant=_not_integer,
+                   parse_int=str, parse_float=str)
+    except (ValueError, RecursionError) as exc:
+        raise ContractError("invalid JSON minification source") from exc
+    compact = bytearray()
+    quoted = escaped = False
+    for byte in source:
+        if not quoted and byte in b" \r\n\t":
+            continue
+        compact.append(byte)
+        if escaped:
+            escaped = False
+        elif byte == ord('"'):
+            quoted = not quoted
+        elif quoted and byte == ord("\\"):
+            escaped = True
+    return hash_bytes(compact)
+
+
+def validate_tokenfold_argv(argv):
+    require(len(argv) >= 3 and argv[1:3] == ["compress", "-"], "only stdin tokenfold compress is supported")
+    pairs = {"--format", "--target-tokens", "--preset", "--encoding", "--compressors", "--representation"}
+    options = {}
+    for index in range(3, len(argv), 2):
+        name = argv[index]
+        require(name in pairs and name not in options and index + 1 < len(argv) and not argv[index + 1].startswith("-"),
+                "unsupported Tokenfold flag/recovery scope")
+        options[name] = argv[index + 1]
+    compressor = options.get("--compressors")
+    representation = options.get("--representation")
+    if compressor is None:
+        require(representation is None, "representation requires an isolated compressor")
+        return None
+    # The legacy dictionary codec is covered by core goldens, not selectable on this 0.7 path.
+    require(compressor in ("json_minify", "json_field_fold", "log_field_fold"),
+            "qualification requires one supported lossless compressor")
+    formats = ("text", "command", "command_output") if compressor == "log_field_fold" else ("json",)
+    require(options.get("--format") in formats, "isolated compressor requires its explicit generic JSON or log format")
+    require(representation == "folded" if compressor == "json_field_fold" else representation in (None, "json"),
+            "representation does not match the isolated compressor")
+    require(options.get("--encoding", "json") == "json", "isolated compressor qualification excludes alternate encodings")
+    return compressor
+
+
+def has_column_frame(raw):
+    """Check treatment exposure; native Rust still owns validation and the inverse."""
+    try:
+        pending = [json.loads(raw, object_pairs_hook=_pairs, parse_constant=_not_integer)]
+    except (ValueError, RecursionError) as exc:
+        raise ContractError("unverifiable column frame JSON") from exc
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            cols, rows = value.get("__tf_cols__"), value.get("__tf_rows__")
+            if (isinstance(cols, list) and cols and all(isinstance(c, str) for c in cols)
+                    and isinstance(rows, list) and rows and all(isinstance(r, list) for r in rows)):
+                return True
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    return False
+
+
+def verify_log_fold(source, payload):
+    # Compare each part in place: an untrusted dictionary can expand far beyond the artifact cap.
+    lines = io.BytesIO(payload)
+    marker = b"__tf_logfold1__\n"
+    require(lines.readline() == marker and not source.startswith(marker) and not payload.endswith(b"\n"),
+            "isolated log folding did not expose a new log frame")
+    templates = parse_json(lines.readline())
+    require(isinstance(templates, list) and templates and all(isinstance(t, str) for t in templates),
+            "invalid log templates")
+    try:
+        parts = [t.encode("utf-8").split(b"\0") for t in templates]
+        payload.decode("utf-8")
+    except UnicodeError as exc:
+        raise ContractError("invalid log encoding") from exc
+    offset = 0
+    for line in lines:
+        row = line.removesuffix(b"\n").split(b" ")
+        require(row[0].isdigit() and len(row[0]) <= 10 and int(row[0]) < len(parts), "invalid log row")
+        template = parts[int(row[0])]
+        require(len(row) == len(template), "invalid log captures")
+        for index, literal in enumerate(template):
+            if index:
+                require(source.startswith(row[index], offset), "changed log capture")
+                offset += len(row[index])
+            require(source.startswith(literal, offset), "changed log template")
+            offset += len(literal)
+    require(offset == len(source), "incomplete log frame")
+
+
+def check_isolated_transform(compressor, receipt, source, payload):
+    steps = receipt.get("transforms")
+    require(receipt["schema_version"].startswith("2.") and receipt.get("fidelity") == "lossless" and isinstance(steps, list)
+            and all(isinstance(step, dict) and isinstance(step.get("id"), str) and isinstance(step.get("status"), str)
+                    for step in steps), "missing isolated lossless transform evidence")
+    require(receipt.get("encoding") is None and receipt.get("output_encoding") in (None, "json", "native"),
+            "unexpected encoding in isolated compressor receipt")
+    applied = {step["id"] for step in steps if step["status"] == "applied"}
+    changed = payload != source
+    require(len(payload) <= len(source) and (receipt["status"] == "compressed") == changed
+            and applied == ({compressor} if changed else set()),
+            "Tokenfold reply does not match the isolated compressor treatment")
+    if changed and compressor == "json_minify":
+        require(minified_hash(source) == hash_bytes(payload),
+                "isolated minification changed more than JSON whitespace")
+    if changed and compressor == "json_field_fold":
+        require(has_column_frame(payload) and not has_column_frame(source),
+                "isolated column folding did not expose a new column frame")
+    if changed and compressor == "log_field_fold":
+        verify_log_fold(source, payload)
+
+
+def verified_native_treatment(treatment, read, argv):
+    if (not treatment["receipt_hash"] or not treatment["input_hash"] or not treatment["output_hash"]
+            or treatment["input_hash"] == treatment["output_hash"]):
+        return False
+    raw = read(treatment["receipt_hash"])
+    try:
+        receipt = tokenfold_receipt(raw)
+        if any(arg == "--compressors" or arg.startswith("--compressors=") for arg in argv):
+            normalized = [part for arg in argv for part in
+                          (arg.split("=", 1) if arg.startswith("--compressors=") else [arg])]
+            compressor = validate_tokenfold_argv(normalized)
+            check_isolated_transform(compressor, receipt, read(treatment["input_hash"]),
+                                     read(treatment["output_hash"]))
+    except ContractError:
+        return False
+    return (receipt["status"] == "compressed" and receipt.get("fidelity") == "lossless"
+            and all(receipt.get(key) is None for key in ("bypass", "pruning", "retrieval")))
 
 
 def read_bytes(path):
@@ -461,8 +611,9 @@ def operation_amount(op, m):
 
 def episode_outcome(e, m, tasks, artifacts):
     reasons = []
+    arm = m["arms"][e["arm"]]
     expected = {"experiment_id": m["experiment_id"], "manifest_hash": m["content_hash"],
-                "pins_hash": canonical_digest(m["pins"]), "transform_hash": canonical_digest(m["arms"][e["arm"]])}
+                "pins_hash": canonical_digest(m["pins"]), "transform_hash": canonical_digest(arm)}
     if e["task_id"] in tasks:
         expected.update({k: tasks[e["task_id"]][k] for k in ("source_hash", "prompt_hash", "snapshot_hash")})
     else:
@@ -473,6 +624,9 @@ def episode_outcome(e, m, tasks, artifacts):
     if e["status"] != "unexecuted" and (t["input_hash"] != e["source_hash"] or
             t["output_hash"] is None or (t["disposition"] in ("no_op", "fallback") and t["input_hash"] != t["output_hash"])):
         reasons.append("treatment_hash_mismatch")
+    if e["status"] != "unexecuted" and arm["transformation"] == "identity" and (
+            t["disposition"] == "applied" or (t["output_hash"] is not None and t["output_hash"] != t["input_hash"])):
+        reasons.append("identity_treatment_mismatch")
     if e["arm"] == "candidate" and not t["enabled"]:
         reasons.append("candidate_not_enabled")
     if reasons or e["status"] == "invalid":
@@ -527,6 +681,12 @@ def _build_report(experiment):
     exposure = {arm: {d: 0 for d in DISPOSITIONS} for arm in ARMS}
     for e in episodes:
         outcome, reasons = episode_outcome(e, m, tasks, experiment["artifacts"])
+        if (m["analysis"]["mode"] == "claim" and m["arms"][e["arm"]]["transformation"] == "tokenfold"
+                and e["treatment"]["disposition"] == "applied"
+                and not verified_native_treatment(e["treatment"], experiment["artifact_reader"],
+                                                  (m["execution"] or {}).get("tokenfold_argv", []))):
+            reasons.append("unverified_native_treatment")
+            outcome = "invalid"
         key = (e["task_id"], e["trial_id"], e["arm"])
         if key not in planned:
             outcome, reasons = "invalid", reasons + ["unscheduled_episode"]
@@ -740,6 +900,9 @@ def _build_report(experiment):
         blockers.add("diagnostic_only")
     if evidence_class != "held_out":
         blockers.add("not_held_out")
+    if a["mode"] == "claim" and len({(t["source_hash"], t["prompt_hash"], t["snapshot_hash"])
+                                    for t in tasks.values()}) != len(tasks):
+        blockers.add("duplicate_task_inputs")
     if len(tasks) < a["min_tasks"] or min(len([s for s in m["schedule"] if s["task_id"] == tid]) for tid in tasks) < a["min_trials"]:
         blockers.add("inadequate_sample")
     # Descriptive bootstrap is not an independently reviewed inference policy.
@@ -752,15 +915,16 @@ def _build_report(experiment):
         fields(review, "schema_version kind analysis_hash method independent approved reviewer evidence_hash", "method review")
         header(review, "method_review")
         hash_value(review["evidence_hash"], "review evidence")
-        if review["evidence_hash"] in m["bindings"]["artifacts"]:
-            experiment["artifact_reader"](review["evidence_hash"])
+        evidence = review["evidence_hash"]
+        if evidence not in m["bindings"]["artifacts"] or not experiment["artifact_reader"](evidence):
+            blockers.add("missing_method_review_evidence")
         string(review["reviewer"], "reviewer")
         require(type(review["independent"]) is bool and type(review["approved"]) is bool, "invalid review flags")
         reviewed = (review["independent"] and review["approved"] and review["method"] == a["method"] and
                     review["analysis_hash"] == canonical_digest({k: v for k, v in a.items() if k != "review_hash"}))
         if not reviewed:
             blockers.add("invalid_method_review")
-    if reviewed and paired_count == len(m["schedule"]):
+    if reviewed and "duplicate_task_inputs" not in blockers and paired_count == len(m["schedule"]):
         n = len(tasks)
         alpha = 1 - Decimal(a["confidence"])
         epsilon = ((Decimal(4) / alpha).ln() / (2 * n)).sqrt()
@@ -789,8 +953,11 @@ def _build_report(experiment):
         blockers.add("safety_violation")
     if regressions:
         blockers.add("observed_regressions")
-    quality_pass = quality_bounds is not None and not any(k in blockers for k in
-        ("quality_uncertainty_crosses_boundary", "invalid_method_review", "missing_reviewed_inference_policy", "observed_regressions", "safety_violation"))
+    # Only accounting and cost-improvement blockers may coexist with a quality pass.
+    quality_pass = quality_bounds is not None and blockers <= {
+        "unknown_cost_coverage", "missing_price_evidence", "unbound_billing_evidence",
+        "incomplete_cost_evidence", "no_positive_cost_improvement_interval",
+    }
     verdict = ("invalid" if outcomes["invalid"] or invalid_ledger else "regressed" if regressions or safety else
                "no_effect" if evidence_complete and not candidate_exposed else
                "beneficial_for_declared_scope" if not blockers else "inconclusive")
@@ -848,6 +1015,11 @@ def build_plan(m):
 
 
 def import_legacy(m, path):
+    return legacy_evidence(m, path)[0]
+
+
+def legacy_evidence(m, path):
+    """Return the import report and the exact records it checked, without re-reading the file."""
     from paired_records import validate_record, pair_records, aggregate
     raw = read_bytes(path)
     try:
@@ -858,18 +1030,26 @@ def import_legacy(m, path):
     require(bool(records), "no legacy records")
     groups, gaps, costs = defaultdict(list), set(), []
     tasks = {t["id"]: t for t in m["tasks"]}
-    scheduled = {(s["task_id"], s["trial_id"]) for s in m["schedule"]}
+    scheduled = {(s["task_id"], s["trial_id"], arm) for s in m["schedule"] for arm in ARMS}
+    seen = set()
     for i, record in enumerate(records):
         validate_record(record, f"legacy record {i}")
         identifier(record["run_id"], "legacy run ID")
         groups[(record["run_id"], record["model"])].append(record)
         arm = "baseline" if record["arm"] == "raw" else "candidate"
         trial = f"s{record['seed']}-a{record['attempt']}"
+        cell = (record["task_id"], trial, arm)
         if (record["run_id"] != m["experiment_id"] or record["model"] != m["pins"]["model"] or
                 record.get("policy_revision") != m["arms"][arm]["config_hash"] or
-                record["task_id"] not in tasks or (record["task_id"], trial) not in scheduled or
+                record["task_id"] not in tasks or cell not in scheduled or
                 record["environment_snapshot"] != tasks.get(record["task_id"], {}).get("snapshot_hash")):
             gaps.add("legacy_identity_unmapped")
+        elif cell in seen:
+            gaps.add("legacy_duplicate_arm")
+        else:
+            seen.add(cell)
+        if record["outcome"] in ("unknown", "invalid"):
+            gaps.add("legacy_outcome_unresolved")
         measurement = record.get("measurement") or {}
         for key in ("reported_cost", "cost"):
             value = measurement.get(key)
@@ -882,6 +1062,9 @@ def import_legacy(m, path):
                         "unsupported legacy cost precision")
                 costs.append({"record_index": i, "field": "measurement." + key, "amount": money(decimal(format(amount, "f"), key)),
                               "currency": None, "basis": "unclassified"})
+    # Pairing alone cannot detect an entirely omitted trial.
+    if scheduled - seen:
+        gaps.add("legacy_schedule_incomplete")
     results = []
     for (run, model), rows in sorted(groups.items()):
         result = aggregate(*pair_records(rows))
@@ -893,7 +1076,7 @@ def import_legacy(m, path):
             "claim_blockers": sorted(gaps | {"legacy_verification_and_ledger_missing"}),
             "limitations": ["Original bytes retained separately, including failed/invalid/unpaired records and all measurements.",
                             "Legacy labels are not independent verifier receipts or complete billing evidence.",
-                            "Legacy trials map only to predeclared s<seed>-a<attempt> IDs; no trial/model/experiment pins are invented."]}
+                            "Legacy trials map only to predeclared s<seed>-a<attempt> IDs; no trial/model/experiment pins are invented."]}, records
 
 
 def readiness(experiment, report):

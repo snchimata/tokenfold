@@ -12,6 +12,9 @@
 use tokenfold_core::report::OutputSavingsReport;
 use tokenfold_core::token_estimator::TokenEstimator;
 
+mod holdout;
+
+pub use holdout::{HOLDOUT_RESAMPLES, HOLDOUT_SEED, HoldoutEstimate, estimate_holdout_savings};
 pub use tokenfold_core::report::OutputDelta;
 
 pub fn measure_output_delta(

@@ -1,7 +1,7 @@
 """Replacement SDK contracts, exercised against an installed wheel."""
 import json
 import pytest
-import tokenfold as tf
+from tokenfold import _legacy as tf
 
 
 def test_native_fit_and_immutable_receipt():
@@ -14,6 +14,19 @@ def test_native_fit_and_immutable_receipt():
     assert tf.Receipt.from_json(result.receipt.to_json()).to_json() == result.receipt.to_json()
     with pytest.raises((AttributeError, TypeError)):
         result.receipt.target_tokens = 0
+
+
+def test_feature_digest_is_preserved_without_changing_archived_receipts():
+    result = tf.fit("short", target_tokens=20)
+    other = tf.fit("much longer context " * 100, target_tokens=20)
+    assert result.budget_status != other.budget_status
+    assert result.receipt.feature_digest == other.receipt.feature_digest
+    wire = json.loads(result.receipt.to_json())
+    assert len(wire["feature_digest"]) == 64
+    assert wire.pop("feature_digest") == result.receipt.feature_digest
+    archived = tf.Receipt.from_json(json.dumps(wire))
+    assert archived.feature_digest is None
+    assert json.loads(archived.to_json()) == wire
 
 
 def test_data_and_full_provider_snapshot():
@@ -231,13 +244,32 @@ def test_resident_fake_selection_cache_consent_and_no_base_start(runtime):
         assert not (root / "pids").exists()
         counter.calls.clear()
         result = client.fit(optional_context(), target_tokens=20, allow_selection=True)
-        assert result.payload == "query" and result.selection_applied
+        assert result.selection_applied, (result.reason, result.receipt.timings_ms)
+        assert result.payload == "query"
         assert result.groups_dropped == ("a", "b")
         assert result.receipt.scorer_attempted and result.receipt.scorer_succeeded
         assert result.receipt.scorer.qualification == "unqualified"
         assert len(counter.calls) == 2, "required-only candidate reused, not recounted"
         client.warmup(); client.warmup()
         assert len((root / "pids").read_text().splitlines()) == 1
+
+
+def test_resident_startup_timeout_keeps_baseline_then_recovers(runtime):
+    config, root = runtime
+    mode = root / "mode"
+    mode.write_text("startup_timeout")
+    with tf.Tokenfold(counter=LengthCounter(), select=config) as client:
+        baseline = client.fit(optional_context(), target_tokens=20)
+        result = client.fit(optional_context(), target_tokens=20, allow_selection=True)
+        assert result.reason == "scorer_timeout"
+        assert not result.selection_applied and result.groups_kept == ("a", "b")
+        assert result.payload == baseline.payload
+        assert result.receipt.scorer_attempted and not result.receipt.scorer_succeeded
+        assert result.receipt.timings_ms.startup is not None
+        mode.write_text("normal")
+        recovered = client.fit(optional_context(), target_tokens=20, allow_selection=True)
+        assert recovered.selection_applied, (recovered.reason, recovered.receipt.timings_ms)
+        assert recovered.payload == "query" and recovered.receipt.scorer_succeeded
 
 
 def test_scorer_failure_checked_error_retains_baseline(runtime):
@@ -312,6 +344,9 @@ def test_queue_timeout_and_close_wake_waiters(runtime, mode):
         await asyncio.to_thread(client.close)
         with pytest.raises((tf.CancelledError, tf.ClosedError)): await active
         client.close()
+        assert len((root / "pids").read_text().splitlines()) == 1
+        trace = (root / "trace").read_text().splitlines()
+        assert [line.split(":", 2)[2] for line in trace if ":score:" in line] == ["hold"]
     asyncio.run(check())
 
 

@@ -14,6 +14,7 @@ import json
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_paired as rp  # noqa: E402
@@ -165,6 +166,76 @@ def test_a_mismatched_environment_never_pairs_across_snapshots():
     ]
     pairs, unpaired, _ = rp.pair_records(records)
     assert pairs == [] and unpaired[0]["reason"] == "missing_arm", (pairs, unpaired)
+
+
+def test_records_require_complete_unambiguous_identity():
+    for field in ("seed", "attempt"):
+        row = record("t", "raw", "success")
+        del row[field]
+        _rejects(row, field)
+        _rejects(record("t", "raw", "success", **{field: True}), field)
+    for field, value in (("run_id", "  "), ("run_id", []), ("policy_revision", {}),
+                         ("environment_snapshot", "sha256:abc"),
+                         ("environment_snapshot", "sha256:" + "g" * 64)):
+        _rejects(record("t", "raw", "success", **{field: value}), field)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory, "runs.jsonl")
+        path.write_text('{"run_id":"first",' + json.dumps(record("t", "raw", "success"))[1:])
+        assert rp.main(["--records", str(path)]) == 2
+
+
+def test_model_and_run_must_match_and_gates_cannot_pool_contrasts():
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory, "runs.jsonl")
+        for key in ("run_id", "model", "policy_revision"):
+            rows = [record(task, arm, "success", policy_revision=arm)
+                    for task in ("a", "b") for arm in rp.ARMS]
+            rows[-1][key] = "other"
+            if key != "policy_revision":
+                pairs, unpaired, _ = rp.pair_records(rows)
+                assert len(pairs) == 1 and len(unpaired) == 2
+                rows[-2][key] = "other"
+            path.write_text("\n".join(map(json.dumps, rows)))
+            assert rp.main(["--records", str(path), "--gate"]) == 1
+        path.write_text("\n".join(map(json.dumps, rows[:2])))
+        assert rp.main(["--records", str(path), "--gate"]) == 0
+        assert rp.main(["--records", str(path), "--gate", "--max-cfr", "nan"]) == 2
+
+
+def test_offline_gate_checks_each_contrast_even_when_the_pool_passes():
+    records = [record(label, arm, "success", model=f"dummy-scorer-v0+{label}", policy_revision=label)
+               for label in ("lossless@0.5", "lossy@0.1") for arm in rp.ARMS]
+    args = ["--run-offline", "--gate", "--max-cfr", "0.5"]
+    with patch.object(rp, "run_offline", return_value=(records, [])), patch("builtins.print") as output:
+        assert rp.main(args) == 0
+        records[-1]["outcome"] = "failure"
+        assert rp.main(args) == 1
+        report = json.loads(output.call_args.args[0])
+        assert report["conditional_failure_rate"] == 0.5
+        assert any("lossy@0.1" in failure for failure in report["failures"])
+        records[-2]["outcome"] = "failure"
+        assert rp.main(args) == 1  # The lossy contrast now has no raw successes.
+
+
+def test_offline_gate_refuses_missing_candidates_and_requested_proxy():
+    with patch.object(rp.rb, "_TOKENFOLD_BIN", "fixture"), \
+            patch.object(rp.rb, "count_tokens", return_value=100), \
+            patch.object(rp.rb, "compress_tokenfold", side_effect=lambda source, _: source), \
+            patch.object(rp.rb, "compress_tokenfold_lossy", return_value=None) as lossy, \
+            patch.object(rp, "run_observation", return_value=([], [])), patch("builtins.print"):
+        assert rp.main(["--run-offline", "--gate"]) == 2
+        lossy.side_effect = lambda source, _: source
+        assert rp.main(["--run-offline", "--observation-arm", "--gate"]) == 2
+        assert rp.main(["--run-offline", "--observation-arm"]) == 0
+
+
+def test_gate_compares_unrounded_counts():
+    report = rp.aggregate(*rp.pair_records(truth_table_records()))
+    report["paired_outcomes"]["raw_success_candidate_failure"] = 1
+    report["raw_successes"] = 199
+    report["conditional_failure_rate"] = 0.005
+    assert rp.gate_failures(report, 0.005)
+    assert not rp.gate_failures(report, 1 / 199)
 
 
 def test_an_invalid_run_without_a_reason_is_rejected_at_read_time():

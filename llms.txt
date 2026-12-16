@@ -1,0 +1,27 @@
+# Tokenfold
+
+> Local-first token compression for AI applications and agents.
+
+## Guides
+
+- [Platform support](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/platform-support.md)
+- [Limitations](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/limitations.md)
+- [Security and data handling](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/security-model.md)
+- [Configuration and MCP clients](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/configuration.md)
+- [Migrating from the 0.6 SDK to 0.7](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/sdk-migration.md)
+- [Choose an integration](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/integrations.md)
+- [Prompt layout for agents that wake repeatedly](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/cache-layout.md)
+- [Lossless request preparation in ASGI](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/asgi.md)
+- [Run Tokenfold in front of LiteLLM](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/integrations/litellm.md)
+- [Route native Vertex AI generation](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/vertex.md)
+- [Run Tokenfold as a user service](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/service.md)
+- [Container image](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/container.md)
+- [Deploy Tokenfold on a team host](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/deployment.md)
+- [Local proxy observability](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/observability.md)
+- [Report local savings](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/gain.md)
+- [Offline output-token holdout reports](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/output-savings.md)
+- [Troubleshooting](https://raw.githubusercontent.com/snchimata/tokenfold/main/docs/troubleshooting.md)
+
+## Full text
+
+- [All guides](https://raw.githubusercontent.com/snchimata/tokenfold/main/llms-full.txt)

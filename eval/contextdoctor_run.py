@@ -81,6 +81,8 @@ def validate_approval(m, a):
                    "free-provider usage rates must be zero and bound to the frozen catalog")
     else:
         cd.require(a["credential_env"] is None and a["image"] is not None, "container credentials/image invalid")
+        cd.require(m["analysis"]["mode"] == "diagnostic",
+                   "local execution is diagnostic only until per-task safety evidence is supported")
     needs_docker = a["adapter"] == "container" or any(v["transformation"] == "tokenfold" for v in m["arms"].values())
     if needs_docker:
         cd.require(isinstance(a["docker_path"], str) and Path(a["docker_path"]).is_absolute(), "Docker must be an approved absolute executable")
@@ -90,7 +92,10 @@ def validate_approval(m, a):
         cd.require(m["arms"][arm]["transformation"] in ("identity", "tokenfold"), "unsupported execution transformation")
         if m["arms"][arm]["transformation"] == "tokenfold":
             cd.require(m["arms"][arm]["config_hash"] == cd.canonical_digest(m["execution"]["tokenfold_argv"]), "Tokenfold config pin mismatch")
-            validate_tokenfold_argv(m["execution"]["tokenfold_argv"])
+            compressor = validate_tokenfold_argv(m["execution"]["tokenfold_argv"])
+            if compressor is not None:
+                cd.require(arm == "candidate" and m["arms"]["baseline"]["transformation"] == "identity",
+                           "isolated compressor qualification requires an identity baseline")
 
 
 def minimal_environment(extra=None):
@@ -231,27 +236,18 @@ class Container:
                     raise ExecutionError("container_cleanup_unconfirmed") from exc
 
 
-def validate_tokenfold_argv(argv):
-    cd.require(len(argv) >= 3 and argv[1:3] == ["compress", "-"], "only stdin tokenfold compress is supported")
-    pairs = {"--format", "--target-tokens", "--preset", "--encoding"}
-    index = 3
-    while index < len(argv):
-        cd.require(argv[index] in pairs and index + 1 < len(argv) and not argv[index + 1].startswith("-"), "unsupported Tokenfold flag/recovery scope")
-        index += 2
+validate_tokenfold_argv = cd.validate_tokenfold_argv
 
 
 def tokenfold_transform(container, argv, source, seconds, limit):
-    validate_tokenfold_argv(argv)
+    compressor = validate_tokenfold_argv(argv)
     payload, receipt_bytes = container.invoke(argv, source, seconds, limit, capture_stderr=True)
-    try:
-        receipt = json.loads(receipt_bytes, object_pairs_hook=cd._pairs, parse_float=str, parse_constant=cd._not_integer)
-    except (json.JSONDecodeError, UnicodeError) as exc:
-        raise cd.ContractError("missing Tokenfold receipt") from exc
-    cd.require(isinstance(receipt, dict) and receipt.get("schema_version") in ("1.0", "2.0") and
-               receipt.get("status") in ("compressed", "passthrough"), "unsupported Tokenfold receipt")
+    receipt = cd.tokenfold_receipt(receipt_bytes)
     cd.require(b'"$tf_ref"' not in payload and not receipt.get("pruning") and not receipt.get("retrieval"), "retrieval-capable execution needs a separately admitted adapter")
     disposition = "fallback" if receipt.get("bypass") else "no_op" if payload == source else "applied"
     cd.require(disposition != "fallback" or payload == source, "fallback did not preserve source")
+    if compressor is not None:
+        cd.check_isolated_transform(compressor, receipt, source, payload)
     return {"payload": payload, "receipt_bytes": receipt_bytes, "disposition": disposition}
 
 
@@ -286,6 +282,17 @@ def run(manifest_path, approval_path, out):
             read_artifact(task[k]).decode("utf-8")
         cd.require(task["snapshot_hash"] == task["source_hash"], "only immutable text snapshots are supported")
         cd.require(len(read_artifact(task["source_hash"])) + len(read_artifact(task["prompt_hash"])) + 128 <= m["limits"]["max_output_bytes"], "execution IPC input limit exceeded")
+    # Rebind only evidence referenced by the frozen scope, not arbitrary input paths.
+    evidence = [r["evidence_hash"] for r in m["cost_policy"]["rates"]]
+    if m["analysis"]["review_hash"] is not None:
+        review = cd.parse_json(read_artifact(m["analysis"]["review_hash"]))
+        cd.fields(review, "schema_version kind analysis_hash method independent approved reviewer evidence_hash", "method review")
+        cd.header(review, "method_review")
+        cd.hash_value(review["evidence_hash"], "review evidence")
+        evidence.append(review["evidence_hash"])
+    for h in evidence:
+        if h in m["bindings"]["artifacts"]:
+            read_artifact(h)
     catalog = None
     if approval["adapter"] == "openrouter_free":
         from contextdoctor_openrouter import validate_catalog

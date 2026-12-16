@@ -65,6 +65,30 @@ def approval(m):
             "external_data": "synthetic_only", "credential_env": None}
 
 
+def diagnostic_review_manifest(root):
+    m = executable_manifest(root)
+    a = m["analysis"]
+    a["method"] = "task_hoeffding_bonferroni"
+    evidence = b"Synthetic review evidence, not approval."
+    review = encode({"schema_version": "1.0", "kind": "contextdoctor.method_review",
+                     "analysis_hash": cd.canonical_digest({k: v for k, v in a.items() if k != "review_hash"}),
+                     "method": a["method"], "independent": False, "approved": False,
+                     "reviewer": "synthetic fixture", "evidence_hash": digest(evidence)})
+    price = b"Synthetic price evidence, no modeled or billed spend."
+    a["review_hash"] = digest(review)
+    m["cost_policy"]["rates"] = [{"model": m["pins"]["model"], "metric": "input",
+                                  "rate": "0", "per": 1, "currency": "USD", "evidence_hash": digest(price)}]
+    artifacts = {"review.json": review, "review-evidence.txt": evidence, "price-evidence.txt": price}
+    for name, raw in artifacts.items():
+        (root / name).write_bytes(raw)
+        m["bindings"]["artifacts"][digest(raw)] = name
+    m["bindings"]["artifacts"][digest("unrelated binding")] = "unrelated.txt"
+    m["content_hash"] = cd.canonical_digest(m)
+    (root / "experiment.json").write_bytes(encode(m))
+    (root / "approval.json").write_bytes(encode(approval(m)))
+    return m, artifacts
+
+
 class Execution(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(runner, "bounded execution is not implemented")
@@ -136,6 +160,48 @@ class Execution(unittest.TestCase):
         self.assertEqual(r["exposure"]["candidate"]["no_op"], 2)
         self.assertIsNone(r["economics"]["provider_billed"]["baseline"]["cost_per_verified_success"])
 
+    def test_run_preserves_frozen_review_and_bound_evidence_without_granting_a_claim(self):
+        m, artifacts = diagnostic_review_manifest(self.root)
+        out = self.root / "out"
+        with patch.object(runner.Container, "preflight"), patch.object(runner.Container, "invoke", return_value=b"YES"):
+            self.assertEqual(runner.run(self.root / "experiment.json", self.root / "approval.json", out), 0)
+        experiment = cd.load_experiment(out / "experiment.json", out / "episodes.jsonl")
+        self.assertEqual(experiment["manifest"]["content_hash"], m["content_hash"])
+        for raw in artifacts.values():
+            self.assertEqual(experiment["artifact_reader"](digest(raw)), raw)
+        self.assertNotIn(digest("unrelated binding"), experiment["manifest"]["bindings"]["artifacts"])
+        report = cd.build_report(experiment)
+        self.assertFalse(report["quality_gate"])
+        self.assertIn("invalid_method_review", report["claim_blockers"])
+
+    def test_tampered_frozen_evidence_fails_before_dispatch_or_output_creation(self):
+        for name in ("review.json", "review-evidence.txt", "price-evidence.txt"):
+            with self.subTest(name=name):
+                root = self.root / name
+                root.mkdir()
+                diagnostic_review_manifest(root)
+                (root / name).write_bytes(b"tampered")
+                with patch.object(runner.Container, "preflight") as preflight:
+                    with self.assertRaisesRegex(cd.ContractError, "execution input tampered"):
+                        runner.run(root / "experiment.json", root / "approval.json", root / "out")
+                preflight.assert_not_called()
+                self.assertFalse((root / "out").exists())
+
+    def test_local_claim_execution_is_refused_before_dispatch_or_output_creation(self):
+        m = executable_manifest(self.root)
+        m["analysis"]["mode"] = "claim"
+        m["content_hash"] = cd.canonical_digest(m)
+        (self.root / "experiment.json").write_bytes(encode(m))
+        (self.root / "approval.json").write_bytes(encode(approval(m)))
+        out = self.root / "out"
+        with patch.object(runner.Container, "preflight") as preflight, \
+             patch.object(runner.Container, "invoke", return_value=b"YES") as invoke:
+            with self.assertRaisesRegex(cd.ContractError, "local execution is diagnostic only"):
+                runner.run(self.root / "experiment.json", self.root / "approval.json", out)
+        preflight.assert_not_called()
+        invoke.assert_not_called()
+        self.assertFalse(out.exists())
+
     def test_container_command_is_networkless_readonly_nonroot_and_cleans_up(self):
         m = executable_manifest(self.root)
         c = runner.Container(approval(m), m["execution"])
@@ -171,6 +237,192 @@ class Execution(unittest.TestCase):
         with patch.object(runner.Container, "invoke", return_value=(b'{"$tf_ref":"x"}', b'{"schema_version":"2.0","status":"compressed"}')):
             with self.assertRaises(ValueError):
                 runner.tokenfold_transform(c, ["/bin/tokenfold", "compress", "-"], b"{}", 1, 8192)
+
+    def test_accepts_additive_2x_lossless_receipt_but_not_an_unknown_major(self):
+        argv = ["/bin/tokenfold", "compress", "-"]
+        original, compressed = b'{ "answer": "YES" }', b'{"answer":"YES"}'
+        v22 = b'{"schema_version":"2.2","status":"compressed","fidelity":"lossless","future_note":true}'
+        c = runner.Container({"docker_path": "unused", "image": H}, {})
+        with patch.object(c, "invoke", return_value=(compressed, v22)):
+            decision = runner.tokenfold_transform(c, argv, original, 1, 8192)
+        self.assertEqual(decision["disposition"], "applied")
+        self.assertEqual(decision["receipt_bytes"], v22)
+        legacy = b'{"schema_version":"1.0","status":"compressed"}'
+        with patch.object(c, "invoke", return_value=(compressed, legacy)):
+            self.assertEqual(runner.tokenfold_transform(c, argv, original, 1, 8192)["receipt_bytes"], legacy)
+        for bad in (v22.replace(b'"2.2"', b'"3.0"'), v22.replace(b'"2.2"', b'"2.x"'),
+                    v22.replace(b'"lossless"', b'"reversible"')):
+            with self.subTest(bad=bad), patch.object(c, "invoke", return_value=(compressed, bad)):
+                with self.assertRaises(ValueError):
+                    runner.tokenfold_transform(c, argv, original, 1, 8192)
+
+    def test_isolated_compressors_admit_only_one_lossless_treatment(self):
+        argv = ["/bin/tokenfold", "compress", "-"]
+        for options in (
+            ["--compressors", "json_minify", "--format", "json"],
+            ["--compressors", "json_field_fold", "--format", "json", "--representation", "folded"],
+            ["--compressors", "log_field_fold", "--format", "command", "--preset", "balanced"],
+        ):
+            runner.validate_tokenfold_argv(argv + options)
+        for bad in (
+            ["--compressors", "json_minify,log_field_fold"],
+            ["--compressors", "json_value_dict"],
+            ["--compressors", "record_select"],
+            ["--compressors", "json_minify", "--compressors", "log_field_fold"],
+            ["--compressors", "json_field_fold"],
+            ["--compressors", "log_field_fold", "--representation", "folded"],
+            ["--compressors", "json_minify", "--encoding", "toon"],
+            ["--compressors", "json_minify", "--format", "openai"],
+            ["--compressors", "json_field_fold", "--format", "anthropic", "--representation", "folded"],
+            ["--compressors", "log_field_fold", "--format", "auto"],
+            ["--representation", "folded"],
+            ["--compressors", "json_minify", "--fidelity", "reversible"],
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                runner.validate_tokenfold_argv(argv + bad)
+
+    def test_isolated_compressor_approval_requires_an_identity_baseline(self):
+        m = executable_manifest(self.root)
+        argv = ["/bin/tokenfold", "compress", "-", "--format", "json", "--compressors", "json_minify"]
+        m["execution"]["tokenfold_argv"] = argv
+        m["arms"]["baseline"]["transformation"] = "identity"
+        m["arms"]["candidate"].update(transformation="tokenfold", config_hash=cd.canonical_digest(argv))
+        m["content_hash"] = cd.canonical_digest(m)
+        runner.validate_approval(m, approval(m))
+        m["arms"]["baseline"].update(transformation="tokenfold", config_hash=cd.canonical_digest(argv))
+        m["content_hash"] = cd.canonical_digest(m)
+        with self.assertRaisesRegex(ValueError, "identity baseline"):
+            runner.validate_approval(m, approval(m))
+
+    def test_isolated_compressor_receipt_binds_actual_exposure(self):
+        c = runner.Container({"docker_path": "unused", "image": H}, {})
+        argv = ["/bin/tokenfold", "compress", "-", "--format", "json", "--compressors", "json_minify"]
+        original, compressed = b'{ "answer": "YES" }', b'{"answer":"YES"}'
+        receipt = {"schema_version": "2.2", "fidelity": "lossless", "status": "compressed",
+                   "transforms": [{"id": "secret_redaction", "status": "no_op"},
+                                  {"id": "json_minify", "status": "applied"}]}
+        with patch.object(c, "invoke", return_value=(compressed, encode(receipt))):
+            self.assertEqual(runner.tokenfold_transform(c, argv, original, 1, 8192)["disposition"], "applied")
+        for bad, output in (
+            (dict(receipt, transforms=[{"id": "log_field_fold", "status": "applied"}]), compressed),
+            (dict(receipt, transforms=[{"id": "secret_redaction", "status": "applied"}]), compressed),
+            (dict(receipt, transforms=[{"id": "json_minify", "status": "skipped"}]), compressed),
+            (dict(receipt, transforms=[{"id": "json_minify", "status": "applied"}]), original),
+            (dict(receipt, fidelity=None), compressed),
+            (dict(receipt, output_encoding="toon", encoding={"name": "toon"}), compressed),
+            (receipt, original + b" "),
+        ):
+            with self.subTest(bad=bad, output=output), patch.object(c, "invoke", return_value=(output, encode(bad))):
+                with self.assertRaises(ValueError):
+                    runner.tokenfold_transform(c, argv, original, 1, 8192)
+        noop = dict(receipt, status="passthrough", transforms=[])
+        with patch.object(c, "invoke", return_value=(original, encode(noop))):
+            self.assertEqual(runner.tokenfold_transform(c, argv, original, 1, 8192)["disposition"], "no_op")
+
+    def test_minified_json_or_literal_marker_does_not_count_as_column_fold_exposure(self):
+        c = runner.Container({"docker_path": "unused", "image": H}, {})
+        argv = ["/bin/tokenfold", "compress", "-", "--format", "json",
+                "--compressors", "json_field_fold", "--representation", "folded"]
+        receipt = encode({"schema_version": "2.2", "fidelity": "lossless", "status": "compressed",
+                          "transforms": [{"id": "json_field_fold", "status": "applied"}]})
+        for compact in (b'{"answer":"YES"}', b'{"answer":"__tf_cols__ and __tf_rows__"}',
+                        b'{"__tf_cols__":["answer"],"__tf_rows__":[["YES"]]}'):
+            before = b"   " + compact + b"\n"
+            with self.subTest(compact=compact), patch.object(c, "invoke", return_value=(compact, receipt)):
+                with self.assertRaisesRegex(ValueError, "new column frame"):
+                    runner.tokenfold_transform(c, argv, before, 1, 8192)
+        fixtures = Path(__file__).resolve().parent.parent / "tests/golden/json_field_fold"
+        original = (fixtures / "dispatch_rows.in.json").read_bytes()
+        folded = (fixtures / "dispatch_rows.out.json").read_bytes()
+        with patch.object(c, "invoke", return_value=(folded, receipt)):
+            result = runner.tokenfold_transform(c, argv, original, 1, 8192)
+        self.assertEqual(result["disposition"], "applied")
+
+    def test_import_rechecks_isolated_fold_exposure_and_applied_step(self):
+        root = Path(__file__).resolve().parent.parent / "tests/golden"
+        for name, stem, ext, options in (
+            ("log_field_fold", "dispatch", "txt", ["--format", "command"]),
+            ("json_field_fold", "dispatch_rows", "json", ["--format", "json", "--representation", "folded"]),
+        ):
+            source, folded = [(root / name / f"{stem}.{kind}.{ext}").read_bytes() for kind in ("in", "out")]
+            for output, step, expected in ((folded, name, True), (b"{}", name, False),
+                                           (folded, "secret_redaction", False)):
+                receipt = encode({"schema_version": "2.2", "fidelity": "lossless", "status": "compressed",
+                                  "transforms": [{"id": step, "status": "applied"}]})
+                artifacts = {digest(data): data for data in (receipt, source, output)}
+                treatment = dict(input_hash=digest(source), output_hash=digest(output), receipt_hash=digest(receipt))
+                for flags in (["--compressors", name], ["--compressors=" + name]):
+                    argv = ["tokenfold", "compress", "-", *options, *flags]
+                    with self.subTest(name=name, step=step, expected=expected, flags=flags):
+                        self.assertEqual(cd.verified_native_treatment(treatment, artifacts.__getitem__, argv), expected)
+
+    def test_log_proof_rejects_wrong_rows_captures_and_partial_output(self):
+        header = b'__tf_logfold1__\n["job=\\u0000\\n"]\n'
+        source = b"job=17\njob=23\n"
+        cd.verify_log_fold(source, header + b"0 17\n0 23")
+        for rows in (b"0 17", b"0 17\n0 24", b"1 17", b"0", b"0 17\n0 23\n", b"0 17\n0 23 24"):
+            with self.subTest(rows=rows), self.assertRaises(cd.ContractError):
+                cd.verify_log_fold(source, header + rows)
+
+    def test_isolated_minify_preserves_json_lexemes_and_string_whitespace(self):
+        c = runner.Container({"docker_path": "unused", "image": H}, {})
+        argv = ["/bin/tokenfold", "compress", "-", "--format", "json", "--compressors", "json_minify"]
+        receipt = encode({"schema_version": "2.2", "fidelity": "lossless", "status": "compressed",
+                          "transforms": [{"id": "json_minify", "status": "applied"}]})
+        source = br'{ "answer" : "YES  \" please\\", "v": 1e+02 }'
+        correct = br'{"answer":"YES  \" please\\","v":1e+02}'
+        for output in (correct, correct.replace(b"YES", b"NO"), correct.replace(b"  ", b" "),
+                       correct.replace(b"1e+02", b"100"), correct.replace(b"YES", br"\u0059ES")):
+            with self.subTest(output=output), patch.object(c, "invoke", return_value=(output, receipt)):
+                if output == correct:
+                    self.assertEqual(runner.tokenfold_transform(c, argv, source, 1, 8192)["payload"], correct)
+                else:
+                    with self.assertRaisesRegex(ValueError, "minification"):
+                        runner.tokenfold_transform(c, argv, source, 1, 8192)
+                artifacts = {digest(receipt): receipt, digest(source): source, digest(output): output}
+                treatment = dict(input_hash=digest(source), output_hash=digest(output), receipt_hash=digest(receipt))
+                self.assertEqual(cd.verified_native_treatment(treatment, artifacts.__getitem__, argv), output == correct)
+
+        with self.assertRaisesRegex(ValueError, "minification"):
+            cd.minified_hash(b'[1 2]')
+
+    def test_isolated_candidate_keeps_native_receipt_in_completed_report(self):
+        m = executable_manifest(self.root)
+        argv = ["/bin/tokenfold", "compress", "-", "--format", "json", "--compressors", "json_minify"]
+        original, compressed = b'{ "answer": "YES" }', b'{"answer":"YES"}'
+        source_file = self.root / "isolated-source.json"
+        source_file.write_bytes(original)
+        h = digest(original)
+        m["bindings"]["artifacts"][h] = source_file.name
+        for task in m["tasks"]:
+            task.update(source_hash=h, snapshot_hash=h)
+        m["execution"]["tokenfold_argv"] = argv
+        m["arms"]["candidate"].update(transformation="tokenfold", config_hash=cd.canonical_digest(argv))
+        m["content_hash"] = cd.canonical_digest(m)
+        (self.root / "experiment.json").write_bytes(encode(m))
+        (self.root / "approval.json").write_bytes(encode(approval(m)))
+        receipt = encode({"schema_version": "2.2", "fidelity": "lossless", "status": "compressed",
+                          "transforms": [{"id": "json_minify", "status": "applied"}]})
+
+        def invoke(operation, payload, seconds, limit, **kwargs):
+            if operation == argv:
+                self.assertEqual(payload, original)
+                self.assertTrue(kwargs["capture_stderr"])
+                return compressed, receipt
+            message = json.loads(payload)
+            return json.loads(message["context"])["answer"].encode()
+
+        out = self.root / "out"
+        with patch.object(runner.Container, "preflight"), patch.object(runner.Container, "invoke", side_effect=invoke):
+            self.assertEqual(runner.run(self.root / "experiment.json", self.root / "approval.json", out), 0)
+        report = json.loads((out / "report.json").read_bytes())
+        self.assertEqual(report["exposure"]["candidate"]["applied"], 2)
+        self.assertEqual(report["counts"]["verified_successes"], {"baseline": 2, "candidate": 2})
+        episodes = [json.loads(line) for line in (out / "episodes.jsonl").read_bytes().splitlines()]
+        for episode in episodes:
+            if episode["arm"] == "candidate":
+                self.assertEqual(episode["treatment"]["receipt_hash"], digest(receipt))
+                self.assertEqual(episode["treatment"]["output_hash"], digest(compressed))
 
     def test_cleanup_failure_does_not_count_as_confirmed_removal(self):
         m = executable_manifest(self.root)

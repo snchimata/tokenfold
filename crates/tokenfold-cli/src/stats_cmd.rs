@@ -111,6 +111,43 @@ pub fn print_summary(summary: &StatsSummary, json: bool, csv: bool) -> Result<()
     Ok(())
 }
 
+pub fn print_static_gain(summary: &StatsSummary, html: bool) -> Result<(), TokenFoldError> {
+    // Only numeric aggregates enter the markup, never labels or individual records.
+    let rows = [
+        (
+            "Window (seconds)",
+            stats::parse_duration_secs(&summary.window)?.to_string(),
+        ),
+        ("Requests", summary.requests.to_string()),
+        ("Bypasses", summary.bypass_count.to_string()),
+        ("Original tokens", summary.raw_tokens.to_string()),
+        ("Compressed tokens", summary.compressed_tokens.to_string()),
+        ("Saved tokens", summary.saved_tokens.to_string()),
+        ("Savings", format!("{:.1}%", summary.savings_pct)),
+        ("Command coverage", format!("{:.1}%", summary.coverage_pct)),
+    ];
+    let title = "Tokenfold savings";
+    let note = "Recorded token counts exclude projected savings and do not measure billing.";
+    if html {
+        println!(
+            r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>{title}</title></head>
+<body><h1>{title}</h1><table>"#
+        );
+        for (label, value) in rows {
+            println!(r#"<tr><th scope="row">{label}</th><td>{value}</td></tr>"#);
+        }
+        println!("</table><p>{note}</p></body></html>");
+    } else {
+        println!("# {title}\n\n| Metric | Value |\n| --- | ---: |");
+        for (label, value) in rows {
+            println!("| {label} | {value} |");
+        }
+        println!("\n{note}");
+    }
+    Ok(())
+}
+
 fn render_human(summary: &StatsSummary) -> String {
     format!(
         "tokenfold {} stats ({})\n  requests: {}  commands: {} (wrapped {}, raw {})  bypassed: {}\n  tokens: {} -> {} (saved {}, {:.1}%)\n  coverage: {:.1}%  estimated lost tokens: {}\n  recent requests: {}\n",

@@ -5,11 +5,10 @@
 //! no model or vector-database dependency. A vector runtime is opt-in and, in this pass,
 //! unimplemented (see [`vector`]).
 
-mod bm25;
 mod evidence;
 
-pub use bm25::{Bm25Index, Chunk, RetrievedChunk};
 pub use evidence::{EvidenceIndex, IndexBuildReport, IndexRejection, IndexedEntry};
+pub use tokenfold_core::relevance::{Bm25Index, Chunk, RetrievedChunk};
 
 // ponytail: vector runtime intentionally deferred; add a real embedding index (e.g. HNSW) only
 // when a first consumer needs semantic (non-lexical) retrieval. Optional extensions like this

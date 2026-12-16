@@ -1,6 +1,7 @@
 {
   "name": "tokenfold",
-  "version": "0.6.2",
+  "mcpName": "io.github.snchimata/tokenfold",
+  "version": "0.7.0",
   "description": "Native in-process token budget fitting for text and provider requests.",
   "license": "Apache-2.0",
   "repository": {
@@ -37,9 +38,9 @@
       "import": "./dist/index.js"
     },
     "./package.json": "./package.json",
-    "./cli": {
-      "types": "./dist/cli.d.ts",
-      "import": "./dist/cli.js"
+    "./lowlevel": {
+      "types": "./dist/lowlevel.d.ts",
+      "import": "./dist/lowlevel.js"
     }
   },
   "files": [
@@ -55,16 +56,18 @@
     "test:types": "tsc --noEmit --strict --target ES2022 --lib ES2024 --module NodeNext --moduleResolution NodeNext test/fit-types.ts"
   },
   "optionalDependencies": {
-    "@tokenfold/cli-darwin-x64": "0.6.2",
-    "@tokenfold/cli-darwin-arm64": "0.6.2",
-    "@tokenfold/cli-linux-x64": "0.6.2",
-    "@tokenfold/cli-linux-arm64": "0.6.2",
-    "@tokenfold/cli-win32-x64": "0.6.2",
-    "@tokenfold/native-darwin-x64": "0.6.2",
-    "@tokenfold/native-darwin-arm64": "0.6.2",
-    "@tokenfold/native-linux-x64": "0.6.2",
-    "@tokenfold/native-linux-arm64": "0.6.2",
-    "@tokenfold/native-win32-x64": "0.6.2"
+    "@tokenfold/cli-darwin-x64": "0.7.0",
+    "@tokenfold/cli-darwin-arm64": "0.7.0",
+    "@tokenfold/cli-linux-x64": "0.7.0",
+    "@tokenfold/cli-linux-arm64": "0.7.0",
+    "@tokenfold/cli-win32-x64": "0.7.0",
+    "@tokenfold/native-darwin-x64": "0.7.0",
+    "@tokenfold/native-darwin-arm64": "0.7.0",
+    "@tokenfold/native-linux-x64": "0.7.0",
+    "@tokenfold/native-linux-arm64": "0.7.0",
+    "@tokenfold/native-win32-x64": "0.7.0",
+    "@tokenfold/native-linux-x64-musl": "0.7.0",
+    "@tokenfold/native-linux-arm64-musl": "0.7.0"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

@@ -28,17 +28,19 @@
 //! ([`MeasurementEvent::provider_delta_tokens`]): provider prompt count minus local after count,
 //! which is why a local count that over-counts the provider yields a negative number.
 
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::errors::TokenFoldError;
-use crate::report::EstimatorInfo;
+use crate::report::{EstimatorInfo, SimulationBlock};
+use crate::safety::parse_unambiguous_json;
 
-/// Version of the [`MeasurementEvent`] contract. Bump it for any incompatible field change;
-/// readers must reject a version they do not know rather than guess at it.
-pub const MEASUREMENT_SCHEMA_VERSION: &str = "1.0";
+/// Version written for the [`MeasurementEvent`] contract. Minor versions may add fields;
+/// readers reject unsupported major versions.
+pub const MEASUREMENT_SCHEMA_VERSION: &str = "1.1";
 
 /// Prefix a writer puts in front of the serialized event, and [`parse_event_line`] looks for.
 pub const EVENT_LOG_PREFIX: &str = "tokenfold.measurement";
@@ -56,6 +58,19 @@ pub enum CompletionState {
     TimedOut,
     Cancelled,
     Failed,
+}
+
+/// Provider credential headers observed on an attempt, not an authentication result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthKind {
+    None,
+    Bearer,
+    Basic,
+    ApiKey,
+    Multiple,
+    #[serde(other)]
+    Other,
 }
 
 impl CompletionState {
@@ -79,8 +94,7 @@ impl CompletionState {
 pub enum UsageDisposition {
     /// At least one usage snapshot was seen and the whole body was scanned cleanly.
     Reported,
-    /// The body was scanned cleanly and carried no usage (e.g. streaming without
-    /// `stream_options.include_usage`).
+    /// No readable usage (e.g. no usage in the response, or scanning disabled for encoded bytes).
     Absent,
     /// A payload was unparseable, or its `usage` was present but unusable.
     Malformed,
@@ -90,7 +104,7 @@ pub enum UsageDisposition {
 
 /// Which tokenizer family, if any, this codebase can count a model's text with exactly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
 pub enum ModelResolution {
     /// The model maps onto a tokenizer this crate implements, so local counts can claim
     /// exactness for it.
@@ -105,8 +119,16 @@ pub enum ModelResolution {
 /// every locally served model name — resolves to [`ModelResolution::Unknown`] rather than
 /// borrowing another family's exactness.
 pub fn resolve_model(model: &str) -> ModelResolution {
-    // Order matters: `gpt-4o`/`gpt-4.1` must be tested before the shorter `gpt-4` prefix.
-    const O200K_PREFIXES: &[&str] = &["gpt-4o", "gpt-4.1", "chatgpt-4o", "o1", "o3", "o4"];
+    // Test specific GPT-4 families before the shorter `gpt-4` prefix.
+    const O200K_PREFIXES: &[&str] = &[
+        "gpt-4o",
+        "gpt-4.1",
+        "gpt-4.5",
+        "chatgpt-4o",
+        "o1",
+        "o3",
+        "o4",
+    ];
     const CL100K_PREFIXES: &[&str] = &[
         "gpt-4-turbo",
         "gpt-4",
@@ -136,15 +158,26 @@ pub fn resolve_model(model: &str) -> ModelResolution {
 /// `input_tokens`/`output_tokens` accepted as the prompt/completion equivalent. Nothing is
 /// derived: a provider that reports only a total gets `total_tokens` and two `None`s.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProviderUsage {
     pub prompt_tokens: Option<usize>,
     pub completion_tokens: Option<usize>,
     pub total_tokens: Option<usize>,
+    /// Input tokens read from a cache when the provider reports them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<usize>,
+    /// All input tokens written to a cache, including any one-hour writes below.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_tokens: Option<usize>,
+    /// Reasoning tokens reported separately; not additional output tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<usize>,
 }
 
 impl ProviderUsage {
-    /// The provider's own total, or the sum of its two parts when it reported both.
+    /// The provider's own total, or prompt plus completion when it reported both. This fallback
+    /// preserves the source counts; it excludes separate cache components for Anthropic.
     pub fn total(&self) -> Option<usize> {
         self.total_tokens
             .or_else(|| Some(self.prompt_tokens? + self.completion_tokens?))
@@ -153,15 +186,13 @@ impl ProviderUsage {
     /// Folds a later cumulative snapshot over an earlier one, field by field. Overwriting (rather
     /// than accumulating) is what stops a repeated snapshot from being counted twice.
     fn merge(&mut self, later: ProviderUsage) {
-        if later.prompt_tokens.is_some() {
-            self.prompt_tokens = later.prompt_tokens;
-        }
-        if later.completion_tokens.is_some() {
-            self.completion_tokens = later.completion_tokens;
-        }
-        if later.total_tokens.is_some() {
-            self.total_tokens = later.total_tokens;
-        }
+        self.prompt_tokens = later.prompt_tokens.or(self.prompt_tokens);
+        self.completion_tokens = later.completion_tokens.or(self.completion_tokens);
+        self.total_tokens = later.total_tokens.or(self.total_tokens);
+        self.cache_read_tokens = later.cache_read_tokens.or(self.cache_read_tokens);
+        self.cache_write_tokens = later.cache_write_tokens.or(self.cache_write_tokens);
+        self.cache_write_1h_tokens = later.cache_write_1h_tokens.or(self.cache_write_1h_tokens);
+        self.reasoning_tokens = later.reasoning_tokens.or(self.reasoning_tokens);
     }
 }
 
@@ -171,32 +202,66 @@ impl ProviderUsage {
 #[serde(deny_unknown_fields)]
 pub struct MeasurementSpec {
     pub request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_saved_tokens: Option<usize>,
     /// Opaque, privacy-safe session key — see [`opaque_id`]. Absent when the caller supplied none.
     pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_hash: Option<String>,
+    /// Isolated source spans by role, not a partition of the whole request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<BTreeMap<String, SimulationBlock>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_prefix_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_alignment: Option<f64>,
     /// 1-based attempt number within `request_id` (retries and agent steps increment it).
     pub attempt: u32,
     pub model: Option<ModelResolution>,
     /// Identity of the local policy applied to this attempt (e.g. the applied transform
     /// versions); `null` when no local transform ran.
     pub policy_revision: Option<String>,
+    /// Requested feature policy, even when no transform ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_digest: Option<String>,
     pub estimator: Option<EstimatorInfo>,
     pub local_before_tokens: Option<usize>,
     pub local_after_tokens: Option<usize>,
     pub local_transform_micros: Option<u64>,
+    pub upstream_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_kind: Option<AuthKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_label: Option<String>,
 }
 
 impl MeasurementSpec {
     pub fn new(request_id: impl Into<String>) -> Self {
         Self {
             request_id: request_id.into(),
+            status: None,
+            projected_saved_tokens: None,
             session_id: None,
+            agent_label: None,
+            project_hash: None,
+            blocks: None,
+            stable_prefix_sha256: None,
+            prefix_alignment: None,
             attempt: 1,
             model: None,
             policy_revision: None,
+            feature_digest: None,
             estimator: None,
             local_before_tokens: None,
             local_after_tokens: None,
             local_transform_micros: None,
+            upstream_status: None,
+            auth_kind: None,
+            provider_label: None,
         }
     }
 
@@ -215,10 +280,18 @@ impl MeasurementSpec {
         MeasurementEvent {
             schema_version: MEASUREMENT_SCHEMA_VERSION.to_string(),
             request_id: self.request_id.clone(),
+            status: self.status.clone(),
+            projected_saved_tokens: self.projected_saved_tokens,
             session_id: self.session_id.clone(),
+            agent_label: self.agent_label.clone(),
+            project_hash: self.project_hash.clone(),
+            blocks: self.blocks.clone(),
+            stable_prefix_sha256: self.stable_prefix_sha256.clone(),
+            prefix_alignment: self.prefix_alignment,
             attempt: self.attempt,
             model: self.model.clone(),
             policy_revision: self.policy_revision.clone(),
+            feature_digest: self.feature_digest.clone(),
             estimator: self.estimator.clone(),
             local_before_tokens: self.local_before_tokens,
             local_after_tokens: self.local_after_tokens,
@@ -227,6 +300,9 @@ impl MeasurementSpec {
             usage_disposition,
             provider_delta_tokens,
             completion,
+            upstream_status: self.upstream_status,
+            auth_kind: self.auth_kind,
+            provider_label: self.provider_label.clone(),
         }
     }
 }
@@ -234,14 +310,32 @@ impl MeasurementSpec {
 /// One terminal measurement event, serialized as a single JSON object. See the module docs for
 /// the `null`-over-`0` and last-wins rules.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MeasurementEvent {
     pub schema_version: String,
     pub request_id: String,
+    /// Local processing mode when it differs from ordinary forwarding; not the transport outcome.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Observe-mode estimate, never part of actual local-after or provider accounting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_saved_tokens: Option<usize>,
     pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_hash: Option<String>,
+    /// Isolated source spans by role, not a partition of the whole request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<BTreeMap<String, SimulationBlock>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_prefix_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_alignment: Option<f64>,
     pub attempt: u32,
     pub model: Option<ModelResolution>,
     pub policy_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_digest: Option<String>,
     pub estimator: Option<EstimatorInfo>,
     pub local_before_tokens: Option<usize>,
     pub local_after_tokens: Option<usize>,
@@ -255,6 +349,15 @@ pub struct MeasurementEvent {
     /// local after-count exists.
     pub provider_delta_tokens: Option<i64>,
     pub completion: CompletionState,
+    /// Original HTTP response status. Omitted if the attempt never received a response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_status: Option<u16>,
+    /// Fixed label only; absent for older events and surfaces without provider header metadata.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_kind: Option<AuthKind>,
+    /// Optional operator-selected backend label; not a model or usage estimate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_label: Option<String>,
 }
 
 /// Derives an opaque, stable session key from a caller-supplied identifier: 16 hex characters of
@@ -270,7 +373,7 @@ pub fn opaque_id(raw: &str) -> String {
 ///
 /// Returns `None` for any line that is not an event (so a reader can scan a mixed log), and an
 /// error for a line that claims to be an event but cannot be read — including an unknown
-/// `schema_version`, which is never guessed at.
+/// major `schema_version`, which is never guessed at.
 pub fn parse_event_line(line: &str) -> Option<Result<MeasurementEvent, TokenFoldError>> {
     let payload = line.trim().strip_prefix(EVENT_LOG_PREFIX)?;
     Some(parse_event(payload.trim()))
@@ -280,11 +383,32 @@ pub fn parse_event_line(line: &str) -> Option<Result<MeasurementEvent, TokenFold
 pub fn parse_event(json: &str) -> Result<MeasurementEvent, TokenFoldError> {
     let event: MeasurementEvent = serde_json::from_str(json)
         .map_err(|e| TokenFoldError::InvalidInput(format!("unreadable measurement event: {e}")))?;
-    if event.schema_version != MEASUREMENT_SCHEMA_VERSION {
+    if !event
+        .schema_version
+        .strip_prefix("1.")
+        .is_some_and(|minor| !minor.is_empty() && minor.bytes().all(|byte| byte.is_ascii_digit()))
+    {
         return Err(TokenFoldError::InvalidInput(format!(
-            "unsupported measurement event schema_version {} (this build reads {})",
-            event.schema_version, MEASUREMENT_SCHEMA_VERSION
+            "unsupported measurement event schema_version {} (this build reads 1.x)",
+            event.schema_version
         )));
+    }
+    if !event
+        .feature_digest
+        .as_deref()
+        .is_none_or(crate::features::is_digest)
+    {
+        return Err(TokenFoldError::InvalidInput(
+            "invalid measurement feature digest".into(),
+        ));
+    }
+    if !crate::report::valid_prefix(
+        event.stable_prefix_sha256.as_deref(),
+        event.prefix_alignment,
+    ) {
+        return Err(TokenFoldError::InvalidInput(
+            "invalid measurement prefix diagnostics".into(),
+        ));
     }
     Ok(event)
 }
@@ -308,6 +432,8 @@ struct UsageScanner {
     pending: Vec<u8>,
     mode: ScanMode,
     usage: ProviderUsage,
+    gemini: bool,
+    gemini_data_line: bool,
     saw_usage: bool,
     malformed: bool,
     stopped: bool,
@@ -336,6 +462,10 @@ impl UsageScanner {
         if self.stopped || chunk.is_empty() {
             return;
         }
+        if self.gemini {
+            self.push_gemini(chunk);
+            return;
+        }
         self.pending.extend_from_slice(chunk);
         if self.mode == ScanMode::Undecided {
             match self.pending.iter().find(|b| !b.is_ascii_whitespace()) {
@@ -361,6 +491,35 @@ impl UsageScanner {
         self.enforce_bound();
     }
 
+    fn push_gemini(&mut self, chunk: &[u8]) {
+        if self.mode == ScanMode::Document {
+            self.append_gemini(chunk);
+            return;
+        }
+        for part in chunk.split_inclusive(|&byte| byte == b'\n') {
+            let complete = part.strip_suffix(b"\n");
+            if !self.append_gemini(complete.unwrap_or(part)) {
+                return;
+            }
+            if complete.is_some() {
+                let mut line = std::mem::take(&mut self.pending);
+                self.read_line(&line);
+                line.clear();
+                self.pending = line;
+            }
+        }
+    }
+
+    fn append_gemini(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() > MAX_SCAN_BYTES - self.pending.len() {
+            self.stopped = true;
+            self.pending.clear();
+            return false;
+        }
+        self.pending.extend_from_slice(bytes);
+        true
+    }
+
     /// ponytail: bounded scan, not a bounded stream — the body is still forwarded in full; only
     /// this attempt's accounting is abandoned. Providers publish usage last, so a body past the
     /// bound could not be read with a bigger window either.
@@ -380,6 +539,11 @@ impl UsageScanner {
         let pending = std::mem::take(&mut self.pending);
         match self.mode {
             ScanMode::Document => self.read_document(&pending),
+            ScanMode::Events if self.gemini => {
+                // EOF cannot complete a pending data field or close the event.
+                let pending = pending.strip_suffix(b"\r").unwrap_or(&pending);
+                self.malformed |= pending == b"data" || pending.starts_with(b"data:");
+            }
             ScanMode::Events | ScanMode::Undecided => self.read_line(&pending),
         }
     }
@@ -388,8 +552,9 @@ impl UsageScanner {
     /// (the Ollama NDJSON shape). A body where no line parses as an object is malformed: a broken
     /// document must never read as a clean "absent".
     fn read_document(&mut self, pending: &[u8]) {
-        match serde_json::from_slice::<Value>(pending) {
+        match parse_unambiguous_json(pending) {
             Ok(value) => self.read_usage(&value),
+            Err(_) if self.gemini => self.malformed = true,
             Err(_) => {
                 let mut saw_object = false;
                 for line in pending.split(|b| *b == b'\n') {
@@ -397,7 +562,7 @@ impl UsageScanner {
                     if line.is_empty() {
                         continue;
                     }
-                    match serde_json::from_slice::<Value>(line) {
+                    match parse_unambiguous_json(line) {
                         Ok(value) => {
                             saw_object = true;
                             self.read_usage(&value);
@@ -415,38 +580,71 @@ impl UsageScanner {
     /// One server-sent event line. `data:` lines carry the JSON; comments, `event:`/`id:` fields
     /// and the terminal `[DONE]` sentinel carry none.
     fn read_line(&mut self, line: &[u8]) {
-        let line = trim_ascii(line);
-        let Some(payload) = line.strip_prefix(b"data:") else {
+        let line = if self.gemini {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
+                self.gemini_data_line = false;
+                return;
+            }
+            line
+        } else {
+            trim_ascii(line)
+        };
+        let Some(payload) = line
+            .strip_prefix(b"data:")
+            .or_else(|| (self.gemini && line == b"data").then_some(&[][..]))
+        else {
             return;
         };
-        let payload = trim_ascii(payload);
-        if payload == b"[DONE]" {
+        // A second data field belongs to this event, not to an independent JSON snapshot.
+        if self.gemini && std::mem::replace(&mut self.gemini_data_line, true) {
+            self.malformed = true;
             return;
         }
-        match serde_json::from_slice::<Value>(payload) {
+        let payload = trim_ascii(payload);
+        if payload == b"[DONE]" || (self.gemini && payload.is_empty()) {
+            return;
+        }
+        match parse_unambiguous_json(payload) {
             Ok(value) => self.read_usage(&value),
             Err(_) => self.malformed = true,
         }
     }
 
     fn read_usage(&mut self, value: &Value) {
-        match value.get("usage") {
-            None | Some(Value::Null) => {
-                // No nested object: the object itself may be the usage, as in Ollama's
-                // non-streaming chat (`prompt_eval_count`/`eval_count` at the top level).
-                // Anything else is a chunk without usage — ignored, never malformed.
-                if let Some(usage) = usage_from_json(value) {
+        if self.gemini {
+            if let Some(raw) = value.get("usageMetadata").filter(|raw| !raw.is_null()) {
+                if let Some(usage) = gemini_usage_from_json(raw) {
                     self.usage.merge(usage);
+                    // The newest usage-bearing snapshot must attest the total itself.
+                    self.usage.total_tokens = usage.total_tokens;
                     self.saw_usage = true;
+                } else {
+                    self.malformed = true;
                 }
             }
-            Some(raw) => match usage_from_json(raw) {
-                Some(usage) => {
-                    self.usage.merge(usage);
-                    self.saw_usage = true;
-                }
-                None => self.malformed = true,
-            },
+            return;
+        }
+        let raw = [
+            value.get("usage"),
+            value.pointer("/message/usage"),
+            value.pointer("/response/usage"),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|usage| !usage.is_null());
+        // Ollama reports counters directly on the chunk. Unrelated chunks can
+        // lack counters, but a non-null usage object must contain a known count.
+        if raw.is_none() && !value.is_object() {
+            return;
+        }
+        match usage_from_json(raw.unwrap_or(value)) {
+            Some(usage) if usage != ProviderUsage::default() => {
+                self.usage.merge(usage);
+                self.saw_usage = true;
+            }
+            Some(_) if raw.is_none() => {}
+            _ => self.malformed = true,
         }
     }
 
@@ -456,7 +654,10 @@ impl UsageScanner {
     fn outcome(&self) -> (UsageDisposition, Option<ProviderUsage>) {
         if self.stopped {
             (UsageDisposition::Oversized, None)
-        } else if self.malformed {
+        } else if self.malformed
+            || (self.gemini
+                && (self.gemini_data_line || (self.saw_usage && !self.gemini_total_is_valid())))
+        {
             (UsageDisposition::Malformed, None)
         } else if self.saw_usage {
             (UsageDisposition::Reported, Some(self.usage))
@@ -464,29 +665,97 @@ impl UsageScanner {
             (UsageDisposition::Absent, None)
         }
     }
+
+    fn gemini_total_is_valid(&self) -> bool {
+        let Some(total) = self.usage.total_tokens else {
+            return false;
+        };
+        let known = [
+            self.usage.prompt_tokens.or(self.usage.cache_read_tokens),
+            self.usage.completion_tokens,
+            self.usage.reasoning_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .try_fold(0_usize, usize::checked_add);
+        // Cache reads bound an unknown prompt from below, but never get counted twice.
+        known.is_some_and(|sum| sum <= total)
+            && self
+                .usage
+                .cache_read_tokens
+                .zip(self.usage.prompt_tokens)
+                .is_none_or(|(cached, prompt)| cached <= prompt)
+    }
 }
 
-/// Reads a provider `usage` object. Ollama's non-streaming chat reports `prompt_eval_count` and
-/// `eval_count` at the top level instead of a nested `usage` object; those are accepted as the
-/// prompt/completion equivalent. `None` means the value cannot be accounted for (wrong type, or
-/// none of the known counters), which the caller treats as malformed.
+/// A missing or null counter is unreported. A malformed counter or contradictory
+/// aliases invalidate the entire snapshot, not just the field that failed to parse.
 fn usage_from_json(raw: &Value) -> Option<ProviderUsage> {
-    let object = raw.as_object()?;
-    let counter = |keys: &[&str]| {
-        keys.iter()
-            .find_map(|key| object.get(*key).and_then(Value::as_u64))
-            .map(|value| value as usize)
+    raw.as_object()?;
+    let details = |key: &str| match raw.get(key) {
+        None | Some(Value::Null) => Some(&Value::Null),
+        Some(group) => group.is_object().then_some(group),
+    };
+    let prompt = details("prompt_tokens_details")?;
+    let input = details("input_tokens_details")?;
+    let counter = |values: &[Option<&Value>]| {
+        let mut count = None;
+        for value in values.iter().flatten().filter(|v| !v.is_null()) {
+            let n = usize::try_from(value.as_u64()?).ok()?;
+            if count.replace(n).is_some_and(|previous| previous != n) {
+                return None;
+            }
+        }
+        Some(count)
+    };
+    Some(ProviderUsage {
+        prompt_tokens: counter(&[
+            raw.get("prompt_tokens"),
+            raw.get("input_tokens"),
+            raw.get("prompt_eval_count"),
+        ])?,
+        completion_tokens: counter(&[
+            raw.get("completion_tokens"),
+            raw.get("output_tokens"),
+            raw.get("eval_count"),
+        ])?,
+        total_tokens: counter(&[raw.get("total_tokens")])?,
+        cache_read_tokens: counter(&[
+            raw.get("cache_read_input_tokens"),
+            prompt.get("cached_tokens"),
+            input.get("cached_tokens"),
+        ])?,
+        cache_write_tokens: counter(&[
+            raw.get("cache_creation_input_tokens"),
+            prompt.get("cache_write_tokens"),
+            input.get("cache_write_tokens"),
+        ])?,
+        cache_write_1h_tokens: counter(&[
+            details("cache_creation")?.get("ephemeral_1h_input_tokens")
+        ])?,
+        reasoning_tokens: counter(&[
+            details("completion_tokens_details")?.get("reasoning_tokens"),
+            details("output_tokens_details")?.get("reasoning_tokens"),
+        ])?,
+    })
+}
+
+fn gemini_usage_from_json(raw: &Value) -> Option<ProviderUsage> {
+    let fields = raw.as_object()?;
+    let counter = |key| match fields.get(key) {
+        Some(value) => Some(Some(usize::try_from(value.as_u64()?).ok()?)),
+        None => Some(None),
     };
     let usage = ProviderUsage {
-        prompt_tokens: counter(&["prompt_tokens", "input_tokens", "prompt_eval_count"]),
-        completion_tokens: counter(&["completion_tokens", "output_tokens", "eval_count"]),
-        total_tokens: counter(&["total_tokens"]),
+        prompt_tokens: counter("promptTokenCount")?,
+        completion_tokens: counter("candidatesTokenCount")?,
+        // Gemini's total includes tool-use inputs and thoughts. Never reconstruct it.
+        total_tokens: counter("totalTokenCount")?,
+        cache_read_tokens: counter("cachedContentTokenCount")?,
+        reasoning_tokens: counter("thoughtsTokenCount")?,
+        ..ProviderUsage::default()
     };
-    if usage == ProviderUsage::default() {
-        None
-    } else {
-        Some(usage)
-    }
+    (usage != ProviderUsage::default()).then_some(usage)
 }
 
 fn trim_ascii(bytes: &[u8]) -> &[u8] {
@@ -511,7 +780,7 @@ pub struct MeasurementReader<R: Read> {
     inner: R,
     spec: MeasurementSpec,
     sink: EventSink,
-    scanner: UsageScanner,
+    scanner: Option<UsageScanner>,
     emitted: bool,
 }
 
@@ -521,9 +790,29 @@ impl<R: Read> MeasurementReader<R> {
             inner,
             spec,
             sink,
-            scanner: UsageScanner::default(),
+            scanner: Some(UsageScanner::default()),
             emitted: false,
         }
+    }
+
+    /// Keep transfer telemetry and forward bytes, but do not interpret them as usage data.
+    pub fn without_usage_scan(mut self) -> Self {
+        self.scanner = None;
+        self
+    }
+
+    /// On an explicitly selected Gemini generation route, scan only native usage metadata.
+    #[doc(hidden)]
+    pub fn with_gemini_usage(mut self, stream: bool) -> Self {
+        if let Some(scanner) = self.scanner.as_mut() {
+            scanner.gemini = true;
+            scanner.mode = if stream {
+                ScanMode::Events
+            } else {
+                ScanMode::Document
+            };
+        }
+        self
     }
 
     fn emit(&mut self, completion: CompletionState) {
@@ -531,21 +820,31 @@ impl<R: Read> MeasurementReader<R> {
             return;
         }
         self.emitted = true;
-        self.scanner.finish();
-        let (disposition, usage) = self.scanner.outcome();
+        let (disposition, usage) =
+            self.scanner
+                .as_mut()
+                .map_or((UsageDisposition::Absent, None), |scanner| {
+                    scanner.finish();
+                    scanner.outcome()
+                });
         (self.sink)(self.spec.finish(completion, usage, disposition));
     }
 }
 
 impl<R: Read> Read for MeasurementReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         match self.inner.read(buf) {
             Ok(0) => {
                 self.emit(CompletionState::Completed);
                 Ok(0)
             }
             Ok(read) => {
-                self.scanner.push(&buf[..read]);
+                if let Some(scanner) = &mut self.scanner {
+                    scanner.push(&buf[..read]);
+                }
                 Ok(read)
             }
             Err(error) => {
@@ -587,6 +886,33 @@ mod tests {
         drop(reader);
         let emitted = events.lock().unwrap().clone();
         (forwarded, emitted)
+    }
+
+    #[test]
+    fn gemini_usage_bounds_document_whitespace_and_complete_sse_lines() {
+        let whitespace = vec![b' '; MAX_SCAN_BYTES + 1];
+        let (events, sink) = collector();
+        let mut reader =
+            MeasurementReader::new(Cursor::new(&whitespace), spec(), sink).with_gemini_usage(false);
+        let mut forwarded = Vec::new();
+        reader.read_to_end(&mut forwarded).unwrap();
+        assert_eq!(forwarded, whitespace);
+        assert_eq!(
+            events.lock().unwrap()[0].usage_disposition,
+            UsageDisposition::Oversized
+        );
+        drop(reader);
+
+        let mut scanner = UsageScanner {
+            gemini: true,
+            mode: ScanMode::Events,
+            ..UsageScanner::default()
+        };
+        let mut chunk = whitespace;
+        chunk.extend_from_slice(b"\ndata: {\"usageMetadata\":{\"totalTokenCount\":26}}\n\n");
+        scanner.push(&chunk);
+        assert_eq!(scanner.outcome(), (UsageDisposition::Oversized, None));
+        assert!(scanner.pending.is_empty());
     }
 
     /// Yields one byte per `read` call: the worst-case fragmentation a streaming body can have.
@@ -640,6 +966,136 @@ mod tests {
     }
 
     #[test]
+    fn measurement_readers_accept_additive_fields_in_any_1_x_version() {
+        let fixtures = [
+            (
+                include_str!("../../../tests/fixtures/measurement_event_v1.json"),
+                "1.0",
+                118,
+            ),
+            (
+                include_str!("../../../tests/fixtures/measurement_event_v1_1.json"),
+                "1.1",
+                11,
+            ),
+            (
+                include_str!("../../../tests/fixtures/measurement_event_v1_9.json"),
+                "1.9",
+                9,
+            ),
+        ];
+        for (data, version, tokens) in fixtures {
+            let event = parse_event(data).unwrap();
+            assert_eq!(event.schema_version, version);
+            assert_eq!(event.provider_usage.unwrap().prompt_tokens, Some(tokens));
+        }
+        let legacy = r#"{"schema_version":"1.0","request_id":"old","attempt":1,"usage_disposition":"absent","completion":"failed"}"#;
+        let event = parse_event(legacy).unwrap();
+        assert_eq!(event.request_id, "old");
+        assert_eq!(event.auth_kind, None);
+        assert_eq!(event.provider_label, None);
+        assert!(serde_json::to_value(event).unwrap()["upstream_status"].is_null());
+
+        let future = include_str!("../../../tests/fixtures/measurement_event_v1_9.json");
+        let event = parse_event(future).unwrap();
+        let usage = event.provider_usage.unwrap();
+        assert_eq!(usage.prompt_tokens, Some(9));
+        assert_eq!(usage.cache_read_tokens, Some(2));
+        assert_eq!(event.upstream_status, Some(200));
+        assert_eq!(event.auth_kind, Some(AuthKind::Other));
+
+        for version in ["1.", "1.9.0", "2.0"] {
+            assert!(parse_event(&legacy.replace("1.0", version)).is_err());
+        }
+    }
+
+    #[test]
+    fn measurement_reader_rejects_noncanonical_feature_digests_without_echoing_them() {
+        let fixture = include_str!("../../../tests/fixtures/measurement_event_v1_1.json");
+        let mut wire: Value = serde_json::from_str(fixture).unwrap();
+        for invalid in ["a".repeat(63), "A".repeat(64), "g".repeat(64)] {
+            wire["feature_digest"] = invalid.clone().into();
+            let error = parse_event(&wire.to_string()).unwrap_err().to_string();
+            assert!(error.contains("feature digest"));
+            assert!(!error.contains(&invalid));
+        }
+    }
+
+    #[test]
+    fn measurement_prefix_is_optional_and_round_trips() {
+        let mut spec = spec();
+        let wire = serde_json::to_value(&spec).unwrap();
+        assert!(wire.get("stable_prefix_sha256").is_none());
+        assert!(wire.get("prefix_alignment").is_none());
+        spec.stable_prefix_sha256 = Some("a".repeat(64));
+        spec.prefix_alignment = Some(0.75);
+        let (_, events) = forward(b"{}", spec);
+        let wire = serde_json::to_value(&events[0]).unwrap();
+        assert_eq!(wire["stable_prefix_sha256"], "a".repeat(64));
+        assert_eq!(wire["prefix_alignment"], 0.75);
+        assert_eq!(parse_event(&wire.to_string()).unwrap(), events[0]);
+        let mut invalid = wire;
+        invalid["prefix_alignment"] = (-0.1).into();
+        assert!(parse_event(&invalid.to_string()).is_err());
+        invalid["prefix_alignment"] = 1.0.into();
+        invalid["stable_prefix_sha256"] = "invalid".into();
+        assert!(parse_event(&invalid.to_string()).is_err());
+    }
+
+    #[test]
+    fn measurement_blocks_are_optional_and_round_trip() {
+        let mut spec = spec();
+        assert!(serde_json::to_value(&spec).unwrap().get("blocks").is_none());
+        spec.blocks = Some(BTreeMap::from([(
+            "user".into(),
+            SimulationBlock {
+                tokens: 12,
+                exact: false,
+            },
+        )]));
+        let (_, events) = forward(b"{}", spec);
+        let wire = serde_json::to_value(&events[0]).unwrap();
+        assert_eq!(
+            wire["blocks"],
+            serde_json::json!({"user":{"tokens":12,"exact":false}})
+        );
+        assert_eq!(parse_event(&wire.to_string()).unwrap(), events[0]);
+    }
+
+    #[test]
+    fn writes_only_documented_measurement_fields() {
+        let mut spec = spec();
+        spec.upstream_status = Some(200);
+        spec.auth_kind = Some(AuthKind::Bearer);
+        spec.provider_label = Some("ollama".into());
+        let digest = "01".repeat(32);
+        spec.feature_digest = Some(digest.clone());
+        let body = br#"{"usage":{"input_tokens":11,"output_tokens":7,"cache_read_input_tokens":5,"cache_creation_input_tokens":10,"cache_creation":{"ephemeral_1h_input_tokens":7}}}"#;
+        let (_, events) = forward(body, spec);
+        let line = format_event_line(&events[0]).unwrap();
+        let json = line.strip_prefix("tokenfold.measurement ").unwrap();
+        let fixture = include_str!("../../../tests/fixtures/measurement_event_v1_1.json");
+        assert_eq!(parse_event(fixture).unwrap().feature_digest, None);
+        assert_eq!(parse_event(json).unwrap(), events[0]);
+        let mut expected: Value = serde_json::from_str(fixture).unwrap();
+        expected["feature_digest"] = digest.into();
+        expected["provider_label"] = "ollama".into();
+        assert_eq!(serde_json::from_str::<Value>(json).unwrap(), expected);
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/measurement_event_v1_1.schema.json"
+        ))
+        .unwrap();
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["properties"]["schema_version"]["const"], "1.1");
+        for key in expected.as_object().unwrap().keys() {
+            assert!(
+                !schema["properties"][key].is_null(),
+                "undocumented field {key}"
+            );
+        }
+    }
+
+    #[test]
     fn a_pretty_printed_json_body_is_read_as_one_document() {
         let body = b"{\n  \"choices\": [{\"message\": {\"content\": \"hi\"}}],\n  \"usage\": {\n    \"prompt_tokens\": 12,\n    \"completion_tokens\": 3,\n    \"total_tokens\": 15\n  }\n}\n";
         let (forwarded, events) = forward(body, spec());
@@ -673,6 +1129,13 @@ mod tests {
             resolve_model("gpt-4.1-2025-04-14"),
             ModelResolution::Known {
                 model: "gpt-4.1-2025-04-14".to_string(),
+                tokenizer: "o200k_base".to_string()
+            }
+        );
+        assert_eq!(
+            resolve_model("gpt-4.5-preview"),
+            ModelResolution::Known {
+                model: "gpt-4.5-preview".to_string(),
                 tokenizer: "o200k_base".to_string()
             }
         );
@@ -735,8 +1198,9 @@ mod tests {
     fn fragmented_sse_usage_is_found_and_every_byte_is_forwarded() {
         let body = concat!(
             "event: message_start\r\n",
-            "data: {\"type\":\"message_start\",\"usage\":{\"input_tokens\":11}}\r\n\r\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"output_tokens\":1,\"cache_read_input_tokens\":5,\"cache_creation_input_tokens\":10,\"cache_creation\":{\"ephemeral_1h_input_tokens\":7,\"ephemeral_5m_input_tokens\":3}}}}\r\n\r\n",
             ": keep-alive\n\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n",
             "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n",
             "data: [DONE]\n\n"
         );
@@ -753,12 +1217,38 @@ mod tests {
         assert_eq!(events[0].completion, CompletionState::Completed);
         assert_eq!(events[0].usage_disposition, UsageDisposition::Reported);
         assert_eq!(
-            events[0].provider_usage.unwrap(),
-            ProviderUsage {
-                prompt_tokens: Some(11),
-                completion_tokens: Some(7),
-                total_tokens: None
-            }
+            serde_json::to_value(events[0].provider_usage.unwrap()).unwrap(),
+            serde_json::json!({"prompt_tokens":11,"completion_tokens":7,"total_tokens":null,"cache_read_tokens":5,"cache_write_tokens":10,"cache_write_1h_tokens":7})
+        );
+    }
+
+    #[test]
+    fn responses_usage_reports_cache_and_reasoning_without_changing_totals() {
+        let body = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"usage\":null}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":18,\"output_tokens\":7,\"total_tokens\":25,\"input_tokens_details\":{\"cached_tokens\":10,\"cache_write_tokens\":2},\"output_tokens_details\":{\"reasoning_tokens\":4}}}}\n\n",
+        );
+        let (forwarded, events) = forward(body.as_bytes(), spec());
+        assert_eq!(forwarded, body.as_bytes());
+        let usage = events[0].provider_usage.unwrap();
+        assert_eq!(usage.total(), Some(25));
+        assert_eq!(
+            serde_json::to_value(usage).unwrap(),
+            serde_json::json!({
+                "prompt_tokens":18,"completion_tokens":7,"total_tokens":25,"cache_read_tokens":10,"cache_write_tokens":2,"reasoning_tokens":4
+            })
+        );
+    }
+
+    #[test]
+    fn chat_usage_preserves_reported_zero_and_omits_unreported_fields() {
+        let body = br#"{"usage":{"prompt_tokens":13,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":2}}}"#;
+        let (_, events) = forward(body, spec());
+        assert_eq!(
+            serde_json::to_value(events[0].provider_usage.unwrap()).unwrap(),
+            serde_json::json!({
+                "prompt_tokens":13,"completion_tokens":5,"total_tokens":null,"cache_read_tokens":0,"reasoning_tokens":2
+            })
         );
     }
 
@@ -813,6 +1303,56 @@ mod tests {
         assert_eq!(events[0].usage_disposition, UsageDisposition::Malformed);
         assert_eq!(events[0].provider_usage, None);
         assert_eq!(events[0].completion, CompletionState::Completed);
+    }
+
+    #[test]
+    fn malformed_counter_suppresses_partial_usage_even_after_valid_snapshots() {
+        for invalid in [
+            r#"{"usage":{"prompt_tokens":7,"completion_tokens":-1}}"#,
+            r#"{"usage":{"input_tokens":7,"prompt_tokens":8}}"#,
+            r#"{"message":{"usage":{"input_tokens":7,"cache_read_input_tokens":"4"}}}"#,
+            r#"{"message":{"usage":{"input_tokens":7,"cache_creation":{"ephemeral_1h_input_tokens":false}}}}"#,
+            r#"{"response":{"usage":{"input_tokens":7,"input_tokens_details":{"cached_tokens":0.5}}}}"#,
+            r#"{"usage":{"output_tokens":7,"output_tokens_details":[]}}"#,
+            r#"{"usage":{"completion_tokens":7,"completion_tokens_details":{"reasoning_tokens":-1}}}"#,
+            r#"{"prompt_eval_count":7,"eval_count":"1"}"#,
+        ] {
+            let body =
+                format!("data: {{\"usage\":{{\"total_tokens\":42}}}}\n\ndata: {invalid}\n\n");
+            let (forwarded, events) = forward(body.as_bytes(), spec());
+            assert_eq!(forwarded, body.as_bytes());
+            assert_eq!(
+                events[0].usage_disposition,
+                UsageDisposition::Malformed,
+                "{invalid}"
+            );
+            assert_eq!(events[0].provider_usage, None);
+        }
+    }
+
+    #[test]
+    fn duplicate_usage_keys_do_not_survive_document_or_line_fallback() {
+        for body in [
+            r#"{"usage":{"total_tokens":8,"total\u005ftokens":7}}"#,
+            "{\"eval_count\":1}\n{\"eval_count\":2,\"eval_count\":3}\n",
+            "data: {\"usage\":null,\"usage\":{\"total_tokens\":8}}\n\n",
+        ] {
+            let (forwarded, events) = forward(body.as_bytes(), spec());
+            assert_eq!(forwarded, body.as_bytes());
+            assert_eq!(events[0].usage_disposition, UsageDisposition::Malformed);
+            assert_eq!(events[0].provider_usage, None);
+        }
+    }
+
+    #[test]
+    fn consistent_aliases_nullable_details_and_extensions_are_accepted() {
+        let body = br#"{"usage":{"prompt_tokens":7,"input_tokens":7,"output_tokens":null,"input_tokens_details":null,"prompt_tokens_details":{"cached_tokens":0},"future":"unknown"}}"#;
+        let (forwarded, events) = forward(body, spec());
+        assert_eq!(forwarded, body);
+        let usage = events[0].provider_usage.unwrap();
+        assert_eq!(usage.prompt_tokens, Some(7));
+        assert_eq!(usage.completion_tokens, None);
+        assert_eq!(usage.cache_read_tokens, Some(0));
     }
 
     #[test]
@@ -910,6 +1450,29 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_read_does_not_complete_an_inflight_body() {
+        let (events, sink) = collector();
+        let mut reader = MeasurementReader::new(
+            FailsAfter::new(Cursor::new(b"partial"), ErrorKind::UnexpectedEof),
+            spec(),
+            sink,
+        );
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        assert!(events.lock().unwrap().is_empty());
+
+        let mut forwarded = Vec::new();
+        assert_eq!(
+            reader.read_to_end(&mut forwarded).unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+        assert_eq!(forwarded, b"partial");
+        drop(reader);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].completion, CompletionState::Cancelled);
+    }
+
+    #[test]
     fn abandoning_a_body_yields_one_cancelled_event() {
         let body = b"data: {\"usage\":{\"total_tokens\":5}}\n\ndata: still going\n\n";
         let (events, sink) = collector();
@@ -946,7 +1509,9 @@ mod tests {
         assert_eq!(parse_event_line(&line).unwrap().unwrap(), events[0]);
         assert!(parse_event_line("GET /v1/chat/completions -> 200 (3ms)").is_none());
 
-        let future = line.replace("\"1.0\"", "\"2.0\"");
+        let mut future = serde_json::to_value(&events[0]).unwrap();
+        future["schema_version"] = "2.0".into();
+        let future = format!("{EVENT_LOG_PREFIX} {future}");
         assert!(parse_event_line(&future).unwrap().is_err());
     }
 
@@ -991,6 +1556,7 @@ mod tests {
             .as_object()
             .unwrap()
             .keys()
+            .filter(|key| !matches!(key.as_str(), "stable_prefix_sha256" | "prefix_alignment"))
             .collect::<Vec<_>>();
         assert_eq!(schema_keys, expected_keys);
         assert_eq!(

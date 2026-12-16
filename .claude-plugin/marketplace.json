@@ -1,0 +1,19 @@
+{
+  "name": "tokenfold-local",
+  "description": "Local Tokenfold skills for Claude Code.",
+  "owner": {
+    "name": "Tokenfold"
+  },
+  "plugins": [
+    {
+      "name": "tokenfold",
+      "source": "./plugins/tokenfold",
+      "description": "Show retained local proxy token savings on request."
+    },
+    {
+      "name": "tokenfold-agent-hooks",
+      "source": "./plugins/tokenfold-agent-hooks",
+      "description": "Start an already enabled Tokenfold Claude user service on Linux."
+    }
+  ]
+}

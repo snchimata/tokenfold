@@ -3,7 +3,7 @@
 //! and/or OpenAI-style tool/function definitions.
 //!
 //! It never drops required semantic information — `description`, `required`, `enum`, `type`,
-//! `default`, and `name` fields (and every other field) survive byte-for-byte. The only thing
+//! `default`, and `name` fields (and every other field) retain their parsed values. The only thing
 //! this transform ever shortens is illustrative `"examples"` arrays, which are truncated down
 //! to a configured maximum length wherever they appear in the document.
 
@@ -34,37 +34,274 @@ pub enum SchemaCompactionError {
 /// Returns [`SchemaCompactionError::Invalid`] if `input` is not valid JSON.
 pub fn compact_schema(input: &[u8], max_examples: usize) -> Result<Vec<u8>, SchemaCompactionError> {
     let mut value: Value = serde_json::from_slice(input)?;
-    shorten_examples(&mut value, max_examples);
+    shorten_examples(&mut value, max_examples, &mut || false);
     let bytes = serde_json::to_vec(&value)?;
     Ok(bytes)
+}
+
+pub(crate) fn compact_schema_checked(
+    input: &[u8],
+    max_examples: usize,
+    mut expired: impl FnMut() -> bool,
+) -> Result<Option<Vec<u8>>, SchemaCompactionError> {
+    let Some(mut value) = super::json::parse_json_checked(input, &mut expired)? else {
+        return Ok(None);
+    };
+    if !shorten_examples(&mut value, max_examples, &mut expired) {
+        return Ok(None);
+    }
+    Ok(super::json::write_json_checked(&value, expired)?)
 }
 
 /// Recursively walks `value`, truncating any `"examples"` array (on any object, at any depth)
 /// to `max_examples` elements. Objects without an `"examples"` key, and every scalar
 /// (string/number/bool/null), are left untouched.
-fn shorten_examples(value: &mut Value, max_examples: usize) {
+fn shorten_examples(
+    value: &mut Value,
+    max_examples: usize,
+    expired: &mut impl FnMut() -> bool,
+) -> bool {
+    if expired() {
+        return false;
+    }
     match value {
         Value::Object(map) => {
             if let Some(Value::Array(examples)) = map.get_mut("examples") {
-                examples.truncate(max_examples);
+                while examples.len() > max_examples {
+                    if expired() {
+                        return false;
+                    }
+                    examples.pop();
+                }
             }
-            for v in map.values_mut() {
-                shorten_examples(v, max_examples);
-            }
+            map.values_mut()
+                .all(|child| shorten_examples(child, max_examples, expired))
         }
-        Value::Array(arr) => {
-            for v in arr.iter_mut() {
-                shorten_examples(v, max_examples);
-            }
-        }
-        Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null => {}
+        Value::Array(arr) => arr
+            .iter_mut()
+            .all(|child| shorten_examples(child, max_examples, expired)),
+        Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null => true,
     }
+}
+
+/// Remove optional metadata from one tool input schema, not an arbitrary request.
+/// Returns the removed key count. Unsupported schemas are unchanged. On timeout
+/// (`None`), discard this candidate: the second pass may have edited it.
+pub fn compact_tool_annotations(
+    schema: &mut Value,
+    expired: &mut impl FnMut() -> bool,
+) -> Option<usize> {
+    let declared = schema.get("$schema").is_some();
+    // A reference in the last branch could point at data removed in the first.
+    match visit_schema(schema, 0, declared, false, expired) {
+        Ok(0) | Err(Stop::Unsupported) => Some(0),
+        Err(Stop::Expired) => None,
+        Ok(_) => visit_schema(schema, 0, declared, true, expired).ok(),
+    }
+}
+
+enum Stop {
+    Expired,
+    Unsupported,
+}
+
+fn visit_schema(
+    schema: &mut Value,
+    depth: usize,
+    declared: bool,
+    remove: bool,
+    expired: &mut impl FnMut() -> bool,
+) -> Result<usize, Stop> {
+    if expired() {
+        return Err(Stop::Expired);
+    }
+    if depth >= 128 {
+        return Err(Stop::Unsupported);
+    }
+    let Value::Object(map) = schema else {
+        return Ok(0);
+    };
+    let mut count = 0;
+    for (key, value) in map.iter_mut() {
+        if expired() {
+            return Err(Stop::Expired);
+        }
+        // Dropping a dialect selector must not reinterpret tuple or other draft-specific rules.
+        if declared
+            && matches!(
+                key.as_str(),
+                "prefixItems"
+                    | "additionalItems"
+                    | "dependencies"
+                    | "dependentSchemas"
+                    | "dependentRequired"
+                    | "unevaluatedItems"
+                    | "unevaluatedProperties"
+                    | "minContains"
+                    | "maxContains"
+                    | "contentSchema"
+            )
+        {
+            return Err(Stop::Unsupported);
+        }
+        let mut child = |v: &mut Value| visit_schema(v, depth + 1, declared, remove, expired);
+        match (key.as_str(), value) {
+            ("$schema", Value::String(uri))
+                if depth == 0
+                    && matches!(
+                        uri.as_str(),
+                        "http://json-schema.org/draft-07/schema#"
+                            | "https://json-schema.org/draft/2019-09/schema"
+                            | "https://json-schema.org/draft/2020-12/schema"
+                    ) =>
+            {
+                count += 1
+            }
+            ("title" | "$comment", Value::String(_)) | ("examples", Value::Array(_)) => count += 1,
+            (
+                "$schema" | "$ref" | "$recursiveRef" | "$dynamicRef" | "$vocabulary" | "title"
+                | "$comment" | "examples",
+                _,
+            ) => return Err(Stop::Unsupported),
+            (
+                "properties" | "patternProperties" | "definitions" | "$defs" | "dependencies"
+                | "dependentSchemas",
+                Value::Object(entries),
+            ) => {
+                for sub in entries.values_mut() {
+                    count += child(sub)?;
+                }
+            }
+            ("items", Value::Array(_)) if declared => return Err(Stop::Unsupported),
+            ("allOf" | "anyOf" | "oneOf" | "prefixItems" | "items", Value::Array(entries)) => {
+                for sub in entries {
+                    count += child(sub)?;
+                }
+            }
+            (
+                "items"
+                | "additionalItems"
+                | "additionalProperties"
+                | "contains"
+                | "propertyNames"
+                | "unevaluatedItems"
+                | "unevaluatedProperties"
+                | "contentSchema"
+                | "not"
+                | "if"
+                | "then"
+                | "else",
+                sub,
+            ) => count += child(sub)?,
+            _ => {}
+        }
+    }
+    if remove {
+        map.retain(|key, _| !matches!(key.as_str(), "$schema" | "$comment" | "title" | "examples"));
+    }
+    Ok(count)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn tool_annotations_preserve_property_names_data_order_and_constraints() {
+        let mut schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object", "title": "omit", "$comment": "omit",
+            "properties": {
+                "title": {"type": "string", "title": "omit", "description": "keep"},
+                "examples": {"anyOf": [{"examples": [1], "const": {"title": "keep"}}, false]},
+                "$comment": {"items": {"$comment": "omit", "enum": [{"examples": [1]}]}},
+                "$schema": {"default": {"$schema": "keep"}}
+            },
+            "required": ["title", "examples"], "x-extension": {"title": "keep"}
+        });
+        let mut polls = 0;
+        let original = schema.clone();
+        assert_eq!(
+            compact_tool_annotations(&mut schema, &mut || {
+                polls += 1;
+                false
+            }),
+            Some(6)
+        );
+        let expected = json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "keep"},
+                "examples": {"anyOf": [{"const": {"title": "keep"}}, false]},
+                "$comment": {"items": {"enum": [{"examples": [1]}]}},
+                "$schema": {"default": {"$schema": "keep"}}
+            },
+            "required": ["title", "examples"], "x-extension": {"title": "keep"}
+        });
+        assert_eq!(schema.to_string(), expected.to_string());
+        assert_eq!(
+            compact_tool_annotations(&mut schema, &mut || false),
+            Some(0)
+        );
+        for cutoff in 1..=polls {
+            let mut left = cutoff;
+            assert_eq!(
+                compact_tool_annotations(&mut original.clone(), &mut || {
+                    left -= 1;
+                    left == 0
+                }),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn tool_annotations_skip_references_dialect_switches_and_malformed_metadata() {
+        for mut schema in [
+            json!({"examples":[{}], "allOf":[{"title":"first"},{"$ref":"#/examples/0"}]}),
+            json!({"title":"keep", "properties":{"a":{"$dynamicRef":"#anchor"}}}),
+            json!({"title":"keep", "$schema":"https://example.org/custom"}),
+            json!({"title":"keep", "items":{"$schema":"https://json-schema.org/draft/2020-12/schema"}}),
+            json!({"title":"keep", "$schema":"http://json-schema.org/draft-07/schema#", "items":[true]}),
+            json!({"title":"keep", "examples":{"not":"an array"}}),
+        ] {
+            let before = schema.clone();
+            assert_eq!(
+                compact_tool_annotations(&mut schema, &mut || false),
+                Some(0)
+            );
+            assert_eq!(schema, before);
+        }
+    }
+
+    #[test]
+    fn checked_compaction_matches_the_unbounded_cap_or_returns_no_bytes() {
+        let input = br#"{"examples":[{"examples":["keep","drop"]},{"name":"also dropped"}],"required":["preserve"]}"#;
+        let mut polls = 0usize;
+        let compact = compact_schema_checked(input, 1, || {
+            polls += 1;
+            false
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(compact, compact_schema(input, 1).unwrap());
+        assert_eq!(
+            compact,
+            br#"{"examples":[{"examples":["keep"]}],"required":["preserve"]}"#
+        );
+        for cutoff in 1..=polls {
+            let mut remaining = cutoff;
+            assert!(
+                compact_schema_checked(input, 1, || {
+                    remaining = remaining.saturating_sub(1);
+                    remaining == 0
+                })
+                .unwrap()
+                .is_none()
+            );
+        }
+    }
 
     #[test]
     fn description_field_preserved_byte_for_byte() {

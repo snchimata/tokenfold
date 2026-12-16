@@ -1,6 +1,13 @@
-export { fit, Tokenfold } from './client.js';
-export type { SelectRuntime, ClientOptions, FitOptions, CoreFitOptions } from './client.js';
-export { EncodingCounter, ProviderCounter } from './accounting.js';
-export { Receipt, FitResult } from './types.js';
-export type { Data, Context, Group, Request, MessageGroup, Input, JsonValue, JsonObject, BudgetMode, BudgetStatus, CountBasis, FitFormat, AccountingScope, FitReason, RenderedRequest, TokenCount, TokenCounter, Accounting, ScorerInfo, FitWarning, TimingsMs } from './types.js';
-export { TokenfoldError, InstallationError, InvalidInputError, ConfigError, AccountingError, SafetyError, BusyError, ClosedError, ScorerError, CancelledError, InternalError, BudgetUnmetError, BudgetIndeterminateError } from './errors.js';
+import { native } from './native.js';
+
+export {
+  prepare, prepareRequest, prepareRequestJson, restore, retrieveTool, stats, doctor, wrap, RETRIEVE_TOOL_NAME, Tokenfold,
+  BudgetError, InputError, MissingError, RefusedError, TokenfoldError, UnavailableError,
+} from './sdk.js';
+export type {
+  ClientOptions, CountInput, CounterHook, Decision, DoctorCheck, DoctorReport, FormatHint, Policy, PrepareOptions, ProtectHook, ProtectionUnit, Protocol,
+  GatewayPromptOptions, LedgerStats, RawRequestOptions, ReceiptHook, RequestOptions, RestoreOptions, SaveOptions, SavedContext, Stats, StatsOptions, WrapOptions,
+} from './sdk.js';
+export type { AccountingScope, CountBasis, JsonObject, JsonValue, TokenCount } from './types.js';
+
+native();

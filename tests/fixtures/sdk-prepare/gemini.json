@@ -1,0 +1,17 @@
+[
+  {
+    "name": "gemini-only-newest-function-response",
+    "call": {
+      "protocol": "gemini_generate",
+      "request": "{ \"contents\":[{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call-1\",\"name\":\"queue\",\"args\":{ \"z\":1e+02 }},\"thoughtSignature\":\"sig\\/\\u0062\"}]},{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"id\":\"call-1\",\"name\":\"queue\",\"response\":{ \"rows\" : [ 1, 2, 3, 4, 5, 6, 7 ] }}},{\"text\":\"Keep  this\"}]}], \"cachedContent\":\"cachedContents\\/opaque\" }"
+    },
+    "expected": {
+      "output": "{ \"contents\":[{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call-1\",\"name\":\"queue\",\"args\":{ \"z\":1e+02 }},\"thoughtSignature\":\"sig\\/\\u0062\"}]},{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"id\":\"call-1\",\"name\":\"queue\",\"response\":{\"rows\":[1,2,3,4,5,6,7]}}},{\"text\":\"Keep  this\"}]}], \"cachedContent\":\"cachedContents\\/opaque\" }",
+      "kind": "json_messages",
+      "mode": "optimize",
+      "fidelity": "lossless",
+      "changed": true,
+      "exact": false
+    }
+  }
+]
