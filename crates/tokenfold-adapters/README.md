@@ -2,6 +2,10 @@
 
 Explicit provider-wire adapters for Tokenfold. No provider SDK or model runtime is required.
 
+`cargo add tokenfold-adapters`
+
+The example below also uses `tokenfold-core` to build a policy.
+
 - `compress_for`: legacy OpenAI Chat Completions and Anthropic Messages path.
 - `observation`: opt-in, byte-preserving tool-result splicing for explicit OpenAI Chat
   Completions, OpenAI Responses, Anthropic Messages, and Gemini GenerateContent formats.

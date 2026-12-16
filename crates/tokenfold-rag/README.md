@@ -3,6 +3,10 @@
 Deterministic pure-Rust BM25 retrieval over caller-published evidence. No embedding model,
 vector database or network client is required.
 
+`cargo add tokenfold-rag`
+
+Add `tokenfold-core` separately to use its retrieval store.
+
 `Bm25Index` ranks caller-provided chunks. It is re-exported from the shared implementation
 in `tokenfold_core::relevance`; the existing `tokenfold_rag` imports still work.
 `EvidenceIndex::build` accepts an explicit list

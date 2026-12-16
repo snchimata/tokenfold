@@ -465,6 +465,27 @@ A provider that reports no usage, or a body whose usage
 cannot be read cleanly, records `usage_disposition: absent|malformed|oversized` with a
 `null` count rather than a zero -- and never changes what is forwarded.
 
+### Proxy request and response
+
+This example shows a request with an eligible tool result on the default route.
+Check `usage_disposition` before interpreting a missing token count.
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Arial", "fontSize": "15px", "actorBkg": "#f8fafc", "actorTextColor": "#0f172a", "actorBorder": "#94a3b8", "actorLineColor": "#94a3b8", "signalColor": "#64748b", "signalTextColor": "#334155", "activationBkgColor": "#eff6ff", "activationBorderColor": "#2563eb", "sequenceNumberColor": "#ffffff"}, "sequence": {"mirrorActors": false, "actorMargin": 56, "messageMargin": 36}}}%%
+sequenceDiagram
+    accTitle: Proxy request and response lifecycle
+    accDescr: The client sends a provider-shaped request to Tokenfold Proxy, which applies lossless transforms and forwards the compact request with Authorization unchanged. The upstream response returns through the proxy.
+    autonumber
+    participant C as Client / Agent
+    participant P as Tokenfold Proxy
+    participant U as Upstream LLM
+    C->>+P: Provider-shaped request
+    P->>P: Apply lossless transforms
+    P->>+U: Compact request + unchanged Authorization
+    U-->>-P: Completion / action
+    P-->>-C: Response
+```
+
 ### CLI and low-level Python
 
 For files and stdin, install the CLI with `cargo install tokenfold-cli` or use a

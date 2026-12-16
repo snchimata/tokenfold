@@ -7,9 +7,15 @@ The Rust engine runs in process without a model or a separate server.
 [Supported formats](https://github.com/snchimata/tokenfold#what-can-tokenfold-compress) |
 [Benchmarks and limits](https://github.com/snchimata/tokenfold#benchmark-highlights)
 
-This branch implements the in-process SDK for CPython 3.11 and later. Build and install its wheel to try
-the new interface. Use the [legacy guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration-0.6.md)
-if you are still using the old fit API.
+## Quick start
+
+In a CPython 3.11+ virtual environment:
+
+```sh
+python -m pip install tokenfold
+```
+
+Prepare a JSON value with a token budget and check that it round-trips:
 
 ```python
 import json
@@ -21,7 +27,10 @@ assert json.loads(restore(decision.output)) == value
 ```
 
 The base package does not call a provider, launch the CLI, or download models.
-The separate historical Select runtime still requires Python 3.12 or later.
+For optional local passage ranking, [Select v3](https://github.com/snchimata/tokenfold/blob/main/docs/benchmarks/select-v3.md)
+requires Python 3.12+, a separately provisioned worker and model weights.
+Installing `tokenfold[select]` adds the runtime, not the model.
+
 Linux builds keep the glibc wheels and produce separate `musllinux_1_2` wheels
 for x64 and arm64, using the same CPython 3.11 stable ABI.
 `prepare_request(body, protocol="openai_chat")` changes only eligible tool text;
@@ -39,12 +48,15 @@ With `Tokenfold(store=True, namespace=...)`, use `save`, `load`, `keys`, and
 `delete` to pass exact local context to another process using the same store
 and namespace.
 
-See the [migration guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md).
+See the [raw Gemini JSON example](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md#prepare-explicit-gemini-requests),
+the [migration guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md)
+or the [legacy fit API guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration-0.6.md).
 
 ## Optional agent tools
 
 Install the extra that matches your framework. Import the adapter explicitly;
 the base package does not load a framework or configure tracing.
+For a gateway, see [LiteLLM integration](https://github.com/snchimata/tokenfold/blob/main/docs/integrations/litellm.md).
 
 | Extra | Import from | Entry point |
 | --- | --- | --- |

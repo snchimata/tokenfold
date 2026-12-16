@@ -15,6 +15,34 @@ automatically. If the worker is cold or busy, the existing planner handles
 the request. This is separate from standard agent launches and the historical
 model comparison below.
 
+## Hybrid proxy replay
+
+On eight synthetic questions with distracting passages, the experimental
+INT8 proxy kept **47.2% fewer tool tokens** than the original input.
+The same inputs went through both Claude Messages and Codex Responses.
+We count the eight questions once, not as sixteen independent tests.
+
+| Input to the model | Tool tokens | Haiku exact answers | Luna exact answers |
+| --- | ---: | ---: | ---: |
+| Original | 5,288 | 4/8 | 4/6 |
+| Headroom Kompress | 2,924 | 3/8 | 3/6 |
+| Tokenfold Core + Select v3 INT8 | **2,792** | **7/8** | **5/6** |
+
+**Different policies.** Tokenfold included recovery markers and stored the
+omissions locally. The cached Kompress run targeted half the words without
+retrieval. Counts use `o200k_base` on tool text, not whole requests. The default
+proxy did not apply Select and left these prose samples unchanged.
+
+**Answer checks.** We replayed captured text in signed-in clients and scored
+exact matches after trimming whitespace and ignoring case. For example,
+"local chestnut" did not match "chestnut". Three Haiku inputs were identical
+to earlier FP32 captures, so we reused their answers. Rate limits left six
+complete Luna comparisons. All three variants missed the same weekday
+question. These are small development samples, not a general accuracy or
+speed comparison.
+
+[Standalone model and validation notes](https://huggingface.co/snchimata/tokenfold-select-v3/blob/9ea02d77d716aa2c7e781a03975e33c669bce09b/int8/README.md)
+
 ## Headroom Kompress v2 comparison
 
 At a 50% token cap, Select v3 kept **235 of 587 tokens** in the multi-turn

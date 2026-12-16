@@ -9,95 +9,165 @@
   <a href="#typescript--nodejs"><img alt="Node.js 22+" src="https://img.shields.io/badge/Node.js-22%2B-314761"></a>
 </p>
 
-**Fit more of your work into the next turn.** When you launch Claude Code or
-Codex through Tokenfold, **Core** compresses repetitive tool results locally
-without running another model.
+**Use fewer tokens for logs and JSON in Claude Code and Codex.** Tokenfold
+compresses repetitive tool results locally with no extra LLM calls by default.
 
-**Need to choose what fits?** [Tokenfold Select v3](docs/benchmarks/select-v3.md)
-is our local ranking model. It scores groups of text against your question so
-the most relevant ones can fit a token budget. A dedicated proxy can
-automatically rank eligible prose after you set up Select and authorize
-local storage. Standard Claude Code and Codex launches stay model-free.
-[Download the standalone CPU model (272 MB)](https://huggingface.co/snchimata/tokenfold-select-v3/blob/9ea02d77d716aa2c7e781a03975e33c669bce09b/int8/README.md).
+**Building an AI app?** Use the same Rust engine [in process](#build-with-tokenfold) with Python, Node.js or Rust,
+connect an [OpenAI-compatible client](#drop-in-proxy-for-openai-compatible-clients)
+or expose compression tools through [MCP](#where-tokenfold-fits-in-your-stack).
 
-[Get started](#quick-start) &middot; [Benchmarks](#tokenfold-vs-headroom) &middot;
-[SDKs](#build-with-tokenfold) &middot; [Integrations](#where-tokenfold-fits-in-your-stack)
+[Quick start](#quick-start) &middot; [Headroom benchmarks](#tokenfold-vs-headroom) &middot; [Select v3](#select-v3) &middot; [Terminal demo](#terminal-demo)
 
-![The same 640 log entries take 11,520 tokens before compression and 5,790 after. Decoding restored every byte.](docs/assets/tokenfold-log-savings.gif)
+![A 640-line dispatch log shrinks from 11,520 tokens to 5,790. Decoding restores every byte.](docs/assets/tokenfold-log-savings.gif)
 
-On this synthetic log, Tokenfold left **5,730 more tokens** available for code,
-instructions or other tool results. [Watch the terminal demo and try it yourself](docs/examples/agent-output.md#scale-the-dispatch-log).
+**11,520 to 5,790 tokens (49.7% fewer).** The CLI folded 640 synthetic
+dispatch lines and restored every byte. [Reproduce the result](docs/examples/agent-output.md#scale-the-dispatch-log).
 
 ## Quick start
 
 <a id="installation"></a>
+
+### Try the CLI locally
+
+For Claude Code or Codex, [skip to agent setup](#run-with-claude-code-or-codex).
+For the offline demo, install the CLI with **Node.js 22+** on Linux, macOS or Windows x64:
+
+```sh
+npm install -g tokenfold
+```
+
+Try 50 log entries offline. Only request 43 hit a rate limit (HTTP 429).
+No account, API key or checkout required.
+
+```sh
+node -e "for (let i = 1; i <= 50; i++) {
+  const status = i === 43 ? 429 : 200;
+  console.log('worker dispatch complete',
+    'request=' + i, 'status=' + status,
+    'duration_ms=38 source=internal');
+}" | tokenfold inspect --receipt-format text
+```
+
+**Our result: 850 to 328 tokens (61.4% fewer).** Tokenfold stored the repeated
+text once and kept each request ID and status, including the 429.
+Check `saved_tokens` and `savings_pct` in your receipt. Counts can vary by release.
+
 <a id="get-the-cli-and-proxy"></a>
+<a id="coding-agents-and-mcp-integration"></a>
 
-### Coding agents and MCP integration
+### Run with Claude Code or Codex
 
-From the repository root with the [pinned Rust toolchain](rust-toolchain.toml),
-build both binaries together:
+Agent sessions need **both the CLI and proxy**. If you only have the CLI,
+[download a native archive](https://github.com/snchimata/tokenfold/releases)
+containing both `tokenfold` and `tokenfold-proxy`.
+[Verify the archive](docs/agent-handbook.md#proxy-routing-and-measurement),
+then put both executables on your `PATH`.
 
-```bash
+<details>
+<summary>Build from source</summary>
+
+From the repository root, use the [pinned Rust toolchain](rust-toolchain.toml):
+
+```sh
 cargo build --release --locked -p tokenfold-cli -p tokenfold-proxy
 ```
 
-Add `target/release` to your PATH. Prefer a binary? See
-[release downloads and verification](docs/agent-handbook.md#proxy-routing-and-measurement).
+Put `target/release` first on your `PATH`.
 
-Start your installed agent:
+</details>
 
-```bash
+Launch your installed agent:
+
+```sh
 tokenfold launch claude
 # Or:
 tokenfold launch codex
 ```
 
-Add `--dry-run` to preview routing without starting the client.
+Add `--dry-run` to preview routing. Launch the agent normally next time
+to skip the proxy. Prefer giving the agent a tool instead? [Set up MCP](#where-tokenfold-fits-in-your-stack).
 
-![Claude Code or Codex sends its request through Tokenfold on loopback to your configured provider.](docs/assets/tokenfold-workflow.svg)
-
-Standard launches inspect up to **1 MiB** by default. Tokenfold processes eligible
-tool results individually and keeps the policy stable for the session. A standalone
-proxy, a joined proxy or an explicit limit keeps its own settings.
-
-## What changes?
-
-**Which request hit a rate limit?** Look for status 429. Before and after
-compression, it belongs to request 0043 and took 38 milliseconds. Tokenfold
-writes the repeated labels once instead of repeating them on every line.
-
-![Two log entries with labeled values. Request 0043 still shows status 429 and 38 ms. All eight entries shrink from 144 to 102 tokens.](docs/assets/tokenfold-terminal.svg)
-
-[Try the log, JSON and repository examples](docs/examples/agent-output.md) without a provider key.
+<a id="benchmark-highlights"></a>
 
 ## Tokenfold vs. Headroom
 
-**Fewer tokens in all six workload totals.** We compared 324 matched requests
-across Claude Messages and Codex Responses. The biggest difference came on
-Claude's public fixtures: 7,160 tokens instead of 9,964. The closest was Codex
-on the same set: 7,106 instead of 7,313.
+**28.1% fewer input tokens on Claude public fixtures**: 7,160 versus
+9,964. Across **324 matched requests**, Tokenfold used fewer tokens in all
+six workload totals. The smallest difference was 2.8% on Codex public fixtures.
 
-[![Tokenfold vs matched Headroom: Claude public, mixed and paths used 28.1%, 12.3% and 26.8% fewer tokens; Codex used 2.8%, 4.5% and 3.2% fewer.](docs/assets/tokenfold-comparison.svg)](docs/benchmarks/0.7-comparison.md)
+[![Reduction versus matched Headroom on public, mixed and path workloads: Claude 28.1%, 12.3%, 26.8%; Codex 2.8%, 4.5%, 3.2%.](docs/assets/tokenfold-comparison.svg)](docs/benchmarks/0.7-comparison.md)
 
-**What counted:** whole request bodies, including unchanged requests, using
-`o200k_base`. We excluded Headroom's added retrieval tool and cache marker on
-Claude. All **114 changed requests** decoded back to the original parsed data.
+**114 of 114 changed requests** decoded to the original parsed data.
+The other 210 passed through unchanged.
 
-We replayed the pre-Select proxy build (`9d0bc0fa`) offline against cached
-Headroom captures. This compares input size, not accuracy, cache hits or billing.
-[All counts and methodology](docs/benchmarks/0.7-comparison.md) &middot;
-[Earlier Headroom and TOON results](docs/benchmarks/history.md#competitive-comparison)
+This offline replay compared Core (`9d0bc0fa`, no Select) with cached Headroom
+captures. We counted whole requests with `o200k_base`, excluding Headroom's
+added retrieval tool and cache marker on Claude.
 
-**Looking for model-based compression?** [Tokenfold Select v3](docs/benchmarks/select-v3.md)
-ranks whole groups against a question when the context exceeds a budget.
-[Compare Select with Kompress v2](docs/benchmarks/history.md#tokenfold-select-v3-benchmarks).
-The proxy results above use Core, not Select.
+[Raw and matched counts](docs/benchmarks/0.7-comparison.md) &middot; [Headroom and TOON history](docs/benchmarks/history.md#competitive-comparison)
+
+<a id="select-v3"></a>
+
+## Select v3: when the context still won't fit
+
+If a search returns ten different stack traces, removing repeated labels
+may not be enough. [Tokenfold Select v3](docs/benchmarks/select-v3.md)
+ranks whole passages against your question so you can choose which to send.
+
+| Choose by workload | Core | Select v3 |
+| --- | --- | --- |
+| Best for | Repeated log fields and structured data | Distinct passages competing for space |
+| How it works | Deterministic Rust transforms | A local model scores whole groups against the query |
+| Setup | Built into standard launches | Optional CPU or GPU worker |
+| Trade-off | Compact input may stay unchanged | Selection can hide useful evidence |
+
+[**Get the CPU model (272 MB)**](https://huggingface.co/snchimata/tokenfold-select-v3/blob/9ea02d77d716aa2c7e781a03975e33c669bce09b/int8/README.md) &middot; [Set up a worker](packages/tokenfold-select-runtime/README.md#experimental-cpu-int8) &middot; [Compare with Headroom Kompress](docs/benchmarks/select-v3.md#headroom-kompress-v2-comparison)
+
+**Select vs. Headroom Kompress:** On eight sample questions, the INT8 hybrid
+proxy kept **2,792 of 5,288 tool tokens** versus 2,924 for Kompress.
+[See the different recovery policies and answer checks](docs/benchmarks/select-v3.md#hybrid-proxy-replay).
+
+The INT8 model needs no GPU or full checkpoint. Python dependencies are extra.
+An [experimental dedicated proxy](docs/configuration.md#experimental-select-v3-ranking-on-a-dedicated-proxy)
+can rank eligible prose automatically in reversible token mode with explicit
+storage consent. Standard agent launches do not run Select.
+
+## How it works
+
+![Claude Code or Codex sends a request through the local Tokenfold proxy to your configured provider.](docs/assets/tokenfold-workflow.svg)
+
+The proxy processes eligible tool results individually. Standard launches
+inspect up to **1 MiB** by default and keep the policy stable for the session.
+[Standalone proxies and explicit limits](docs/agent-handbook.md#proxy-routing-and-measurement)
+keep their own settings.
+
+<a id="what-changes"></a>
+
+### What changes in a log?
+
+**Which request hit a rate limit?** Request 0043 returned 429 in 38 ms. Tokenfold stores the labels once in template 0 and keeps each request's values together.
+
+| Before: repeated fields | After: template ID and values |
+| --- | --- |
+| `request=0042 status=200 duration_ms=31` | `0 0042 200 31` |
+| `request=0043 status=429 duration_ms=38` | `0 0043 429 38` |
+
+[See the fields labeled](docs/assets/tokenfold-terminal.svg) &middot; [Try the examples](docs/examples/agent-output.md)
+
+<a id="terminal-demo"></a>
+
+## Terminal demo: measure two requests
+
+![Tokenfold gain reports 2,692 tokens saved across two local proxy requests, from 7,490 to 4,798.](docs/assets/tokenfold-live-cli.gif)
+
+**7,490 to 4,798 tokens (35.9% fewer).** We sent the same JSON sample through Claude Messages and Codex Responses to a local test server. All 30 records matched on both routes. The animation replays the commands and actual `tokenfold gain` output.
+
+[Run the demo without provider credentials](docs/examples/terminal.md).
 
 ## Build with Tokenfold
 
-Use these commands once the release shown above is available on PyPI and npm. The SDKs run in
-process without a proxy or a model download.
+Use the Rust engine directly in your app, without a proxy or a model
+download. If you have an older SDK, see the [migration guide](docs/sdk-migration.md).
 
 ### Python SDK
 
@@ -115,8 +185,11 @@ import json
 from tokenfold import prepare, restore
 
 records = {"answer": 42, "source": "example"}
-decision = prepare(records, target_tokens=32, require_target=True)
-assert json.loads(restore(decision.output)) == records
+decision = prepare(
+    records, target_tokens=32, require_target=True
+)
+restored = restore(decision.output)
+assert json.loads(restored) == records
 print(decision)
 ```
 
@@ -133,7 +206,10 @@ npm install --save-exact tokenfold
 ```js
 import { prepare } from "tokenfold";
 
-const decision = await prepare({ answer: 42 }, { targetTokens: 32, requireTarget: true });
+const decision = await prepare(
+  { answer: 42 },
+  { targetTokens: 32, requireTarget: true }
+);
 console.log(decision.output);
 ```
 
@@ -149,6 +225,16 @@ an importable JavaScript API.
 </details>
 
 [Provider requests, token counting and runnable examples](docs/compression-guide.md#sdk-examples)
+
+### Rust
+
+Embed [`tokenfold-core`](crates/tokenfold-core) to prepare requests in process.
+The [Rust quickstart](examples/quickstart.rs) compresses a sample OpenAI
+request and an API response, then prints token counts and a safety report.
+
+```sh
+cargo run -p tokenfold-core --example quickstart
+```
 
 <a id="interfaces"></a>
 
@@ -182,7 +268,8 @@ see [application integrations](docs/agent-handbook.md#application-integrations).
 
 ### Drop-in proxy for OpenAI-compatible clients
 
-Start the proxy, then point your client at its loopback address.
+Use the [standalone proxy binary](docs/agent-handbook.md#proxy-routing-and-measurement)
+and point your client at its loopback address.
 
 ```bash
 # With the proxy installed:
@@ -192,52 +279,22 @@ tokenfold-proxy --upstream https://api.openai.com
 ```python
 from openai import OpenAI
 
-# Your client's Authorization header is forwarded to upstream unchanged -
-# no credential reconfiguration needed.
-client = OpenAI(base_url="http://127.0.0.1:8787/v1")
-# Existing calls work unchanged: client.chat.completions.create(...)
+# Keep your existing API key.
+client = OpenAI(
+    base_url="http://127.0.0.1:8787/v1"
+)
 ```
 
-The proxy listens on loopback (`127.0.0.1:8787`) by default.
-By default, supported routes compress eligible tool results without minifying
-the surrounding request. Only route credentials to an upstream you trust.
+The proxy listens on loopback (`127.0.0.1:8787`). On supported routes it
+compresses eligible tool results without minifying the surrounding request by default. Only route credentials to an upstream you trust.
 
-<details>
-<summary><strong>Inspect the request path and understand usage counters</strong></summary>
-
-#### Proxy / agent round trip
-
-```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Arial", "fontSize": "15px", "actorBkg": "#f8fafc", "actorTextColor": "#0f172a", "actorBorder": "#94a3b8", "actorLineColor": "#94a3b8", "signalColor": "#64748b", "signalTextColor": "#334155", "activationBkgColor": "#eff6ff", "activationBorderColor": "#2563eb", "sequenceNumberColor": "#ffffff"}, "sequence": {"mirrorActors": false, "actorMargin": 56, "messageMargin": 36}}}%%
-sequenceDiagram
-    accTitle: Proxy request and response lifecycle
-    accDescr: The client sends a provider-shaped request to Tokenfold Proxy, which applies lossless transforms and forwards the compact request with Authorization unchanged. The upstream response returns through the proxy.
-    autonumber
-    participant C as Client / Agent
-    participant P as Tokenfold Proxy
-    participant U as Upstream LLM
-    C->>+P: Provider-shaped request
-    P->>P: Apply lossless transforms
-    P->>+U: Compact request + unchanged Authorization
-    U-->>-P: Completion / action
-    P-->>-C: Response
-```
-
-Check `usage_disposition` in the measurement event before interpreting a missing count.
-[Routing, streaming and measurement reference](docs/agent-handbook.md#proxy-routing-and-measurement).
-
-</details>
+[Follow a request through the proxy](docs/agent-handbook.md#proxy-request-and-response).
 
 ## Measure your own traffic
 
-Run `tokenfold dashboard` while your proxy is running and open the local URL.
-Compare the tokens in the original requests with the tokens sent upstream.
-
-![Three local requests: 11,205 tokens before, 7,167 after. Tokenfold saved 4,038 tokens, or 36.0%.](docs/assets/tokenfold-savings.svg)
-
-[View the original dashboard screenshot](docs/assets/tokenfold-dashboard.png).
-This demo sent the same sample tool result three times to a mock server.
-The counts include the entire request, not just the tool result.
+Run `tokenfold dashboard` while the proxy is running and open the local URL.
+The [dashboard](docs/assets/tokenfold-dashboard.png) counts tokens across
+whole requests, not just tool results.
 
 | Question | Where to look |
 | --- | --- |
@@ -265,6 +322,9 @@ The counts include the entire request, not just the tool result.
 
 See [security and offline use](docs/security-model.md), [platform support](docs/platform-support.md),
 [limitations](docs/limitations.md), and [troubleshooting](docs/troubleshooting.md).
+
+**Try your own log:** `tokenfold inspect path/to/your.log --receipt-format text`
+shows potential savings locally. If it helps, [star Tokenfold](https://github.com/snchimata/tokenfold).
 
 ## Contributing
 

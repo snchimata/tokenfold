@@ -2,6 +2,10 @@
 
 Provider-neutral compression engine used by every Tokenfold binding and transport.
 
+`cargo add tokenfold-core`
+
+The default engine runs locally without a model or proxy.
+
 ```rust
 use tokenfold_core::{CompressionInput, Preset, CompressionPolicy, compress};
 
@@ -13,7 +17,7 @@ let output = compress(input, &policy)?;
 # Ok::<(), tokenfold_core::TokenFoldError>(())
 ```
 
-Run the complete example with `cargo run -p tokenfold-core --example quickstart`.
+From the Tokenfold repository, run the complete example with `cargo run -p tokenfold-core --example quickstart`.
 
 `InputFormat::Auto` selects the compression format in core, before token accounting.
 An explicit format always takes precedence. Captured commands use command output

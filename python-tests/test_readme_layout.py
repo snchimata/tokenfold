@@ -29,7 +29,9 @@ class ReadmeLayout(unittest.TestCase):
         self.assertEqual(self.text.count('Exact decode proves data recovery'), 1)
         self.assertIn('Up to 96.3% fewer tokens (showcase)', self.history)
         self.assertIn('63.9% on the API response, lossless', self.history)
-        self.assertEqual((self.text + self.guide).count('```mermaid'), 2)
+        handbook = (ROOT / 'docs/agent-handbook.md').read_text(encoding='utf-8')
+        self.assertNotIn('```mermaid', self.text)
+        self.assertIn('sequenceDiagram\n    accTitle: Proxy request and response lifecycle', handbook)
         self.assertIn('flowchart LR\n    accTitle: Lossless first', self.guide)
         self.assertLess(self.text.index('## Quick start'), self.text.index('tokenfold-terminal.svg'))
         self.assertLess(self.text.index('tokenfold-comparison.svg'), self.text.index('### Python SDK'))
@@ -39,9 +41,8 @@ class ReadmeLayout(unittest.TestCase):
         quick = self.text.split('### Drop-in proxy for OpenAI-compatible clients\n', 1)[1]
         quick = quick.split('### Interfaces\n', 1)[0]
         self.assertLess(quick.index('```bash'), quick.index('```python'))
-        self.assertLess(quick.index('```python'), quick.index('<details>'))
-        self.assertGreater(quick.index('usage_disposition'), quick.index('<details>'))
-        self.assertIn('usage_disposition', quick)
+        self.assertLess(quick.index('```python'), quick.index('docs/agent-handbook.md#proxy-request-and-response'))
+        self.assertIn('usage_disposition', handbook)
         self.assertGreater(self.guide.index('> `schema_compaction`'), self.guide.index('### Presets'))
         for page in self.pages.values():
             depth = 0

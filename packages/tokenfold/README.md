@@ -7,14 +7,23 @@ The Rust engine runs in process without a model or a separate server.
 [Supported formats](https://github.com/snchimata/tokenfold#what-can-tokenfold-compress) |
 [Benchmarks and limits](https://github.com/snchimata/tokenfold#benchmark-highlights)
 
-This branch implements the native SDK for Node 22+. Use the packed SDK and its
-matching platform addon together. A missing addon fails the import; the SDK does
-not launch the CLI, start a proxy, or require Python.
+## Quick start
+
+Use Node.js 22+ with optional dependencies enabled so npm installs the matching native addon.
+
+```sh
+npm install --save-exact tokenfold
+```
+
+Run this as an ES module (`.mjs`). No CLI process, proxy or Python required.
 
 ```js
 import { prepare } from 'tokenfold';
 
-const decision = await prepare({ answer: 42 }, { targetTokens: 32, requireTarget: true });
+const decision = await prepare(
+  { answer: 42 },
+  { targetTokens: 32, requireTarget: true }
+);
 console.log(decision.output);
 ```
 
@@ -38,5 +47,12 @@ With `new Tokenfold({ store: true, namespace })`, use the async `save`,
 `load`, `keys`, and `delete` methods to pass exact local context to another
 process using the same store and namespace.
 
-See the [migration guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md)
+See the [raw Gemini JSON example](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md#prepare-explicit-gemini-requests),
+the [migration guide](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration.md)
 or [legacy notes](https://github.com/snchimata/tokenfold/blob/main/docs/sdk-migration-0.6.md).
+
+## CLI and agent sessions
+
+Run `npx tokenfold inspect path/to/your.log --receipt-format text` to see
+local savings. [Claude Code and Codex sessions](https://github.com/snchimata/tokenfold#run-with-claude-code-or-codex)
+need both the CLI and the matching proxy. Neither is required for the SDK.

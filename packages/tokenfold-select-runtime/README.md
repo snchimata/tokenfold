@@ -1,4 +1,4 @@
-﻿# tokenfold-select-runtime 0.7.0
+# Tokenfold Select v3 runtime
 
 Lightweight maintained Select v3 runtime. Importing this package does not import
 Torch, load weights, download assets or start a process. It contains no weights.
@@ -7,8 +7,15 @@ See `PROVENANCE.json` and `LICENSE` for port origins and deliberate differences.
 
 ## Explicit setup
 
-Acquire a complete local v3 bundle separately at an immutable revision. Install
-this runtime package into Python >=3.12, then explicitly provision a new destination:
+Install in a Python 3.12+ virtual environment:
+
+```sh
+python -m pip install tokenfold-select-runtime
+```
+
+For the smaller CPU model, skip to [experimental INT8](#experimental-cpu-int8).
+For FP32, acquire a complete local v3 bundle separately at an immutable revision,
+then explicitly provision a new destination:
 
 ```sh
 python -m tokenfold_select_runtime provision --bundle /absolute/bundle --manifest-sha256 EXACT_SHA256 --device cpu --config-out /absolute/select-runtime.json --approved-by OWNER --scratch-root /absolute/caller-owned-scratch
@@ -47,7 +54,7 @@ the separate encoder and head without downloading that checkpoint.
 To rebuild both artifacts from FP32 instead, run `export_int8.py` from
 this source directory using the [export instructions](https://huggingface.co/snchimata/tokenfold-select-v3/blob/9ea02d77d716aa2c7e781a03975e33c669bce09b/int8/README.md#reproduce).
 Never override a failed pin check. The proxy
-requires [explicit reversible forwarding and storage consent](../../docs/configuration.md).
+requires [explicit reversible forwarding and storage consent](https://github.com/snchimata/tokenfold/blob/main/docs/configuration.md#experimental-select-v3-ranking-on-a-dedicated-proxy).
 Provisioning does not activate Select for ordinary Claude or Codex launches.
 
 Approval pins the executable, maintained Python source bytes/version, local model
