@@ -1,6 +1,7 @@
 """Pass only a SharedContext key between two local workflow steps.
 
-Install the 0.7 candidate wheel and one optional framework in the same environment:
+Install the Python SDK and one optional framework in the same environment:
+  python -m pip install tokenfold==0.7.0
   python -m pip install langgraph==1.3.3  # or crewai==1.15.52, or openai-agents==0.20.0
   python examples/shared_context.py langgraph
 

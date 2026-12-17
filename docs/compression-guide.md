@@ -352,7 +352,7 @@ assert decision.output is body  # No eligible tool text in this example.
 
 ### Runnable examples (Python >=3.11, Node.js >=22, Rust >=1.98)
 
-After building and installing the SDK, run the examples under [`examples/`](../examples):
+Follow the [installation and sample output guide](../examples/README.md) for your language. Run the matching command from the repository root:
 
 ```bash
 python examples/quickstart.py      # Python: prepare requests and JSON data
