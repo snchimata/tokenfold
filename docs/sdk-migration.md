@@ -1,8 +1,17 @@
 # Migrating from the 0.6 SDK to 0.7
 
 For the previous interface, pin `tokenfold<0.7` and follow the
-[0.6 guide](sdk-migration-0.6.md). This branch changes the in-process API; it
-does not publish a wheel, npm package, or provider integration.
+[0.6 guide](sdk-migration-0.6.md). To migrate, install the released SDK in a clean environment:
+
+| Runtime | Install | Verify locally |
+| --- | --- | --- |
+| Python 3.11+ | `python -m pip install tokenfold==0.7.0` | [Python quickstart](../examples/quickstart.py) |
+| Node.js 22+ | `npm install --save-exact tokenfold@0.7.0` | [Node quickstart](../examples/quickstart.mjs) |
+
+[Run the examples](../examples/README.md) before switching your application.
+Neither SDK needs a proxy or provider credentials for local preparation.
+
+## API changes
 
 | 0.6 | 0.7 |
 | --- | --- |
@@ -15,7 +24,7 @@ does not publish a wheel, npm package, or provider integration.
 
 Node uses camelCase, for example `prepareRequest`, `targetTokens`, and
 `requireTarget`. Core functions do not send requests. Python supports wrappers
-for covered OpenAI and Anthropic clients. This branch also includes Node
+for covered OpenAI and Anthropic clients. The Node SDK includes
 wrappers for OpenAI and Anthropic; their covered methods are listed below.
 For other surfaces, call `prepareRequest` explicitly before sending the
 returned request.

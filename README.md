@@ -29,7 +29,8 @@ dispatch lines and restored every byte. [Reproduce the result](docs/examples/age
 
 ### Try the CLI locally
 
-For Claude Code or Codex, [skip to agent setup](#run-with-claude-code-or-codex).
+[Run Claude Code or Codex](#run-with-claude-code-or-codex) &middot; [Build an app](#build-with-tokenfold) &middot; [Run the examples](examples/README.md)
+
 For the offline demo, install the CLI with **Node.js 22+** on Linux, macOS or Windows x64:
 
 ```sh
@@ -58,7 +59,7 @@ Check `saved_tokens` and `savings_pct` in your receipt. Counts can vary by relea
 ### Run with Claude Code or Codex
 
 Agent sessions need **both the CLI and proxy**. If you only have the CLI,
-[download a native archive](https://github.com/snchimata/tokenfold/releases)
+[download a native archive](https://github.com/snchimata/tokenfold/releases/latest)
 containing both `tokenfold` and `tokenfold-proxy`.
 [Verify the archive](docs/agent-handbook.md#proxy-routing-and-measurement),
 then put both executables on your `PATH`.
@@ -224,7 +225,7 @@ an importable JavaScript API.
 
 </details>
 
-[Provider requests, token counting and runnable examples](docs/compression-guide.md#sdk-examples)
+[Python, Node.js and Rust quickstarts](examples/README.md) &middot; [Provider requests and token counting](docs/compression-guide.md#sdk-examples)
 
 ### Rust
 
@@ -334,4 +335,4 @@ with a minimal, sanitized example. For security issues, follow the
 
 ## License
 
-[Apache-2.0](LICENSE) &middot; [Contributing](CONTRIBUTING.md) &middot; [Changelog](CHANGELOG.md) &middot; [Demo and launch kit](docs/launch/0.7.0.md)
+[Documentation](docs/README.md) &middot; [Apache-2.0](LICENSE) &middot; [Contributing](CONTRIBUTING.md) &middot; [Changelog](CHANGELOG.md) &middot; [Demo and launch kit](docs/launch/0.7.0.md)

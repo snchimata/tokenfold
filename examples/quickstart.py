@@ -16,6 +16,11 @@ assert data.output == source
 print("== generic JSON preview ==")
 print(data)
 
+compact = prepare(source)
+assert json.loads(compact.output) == json.loads(source)
+print("== default JSON ==")
+print(compact)
+
 folded = prepare(source, representation="folded")
 assert json.loads(restore(folded.output)) == json.loads(source)
 print("== explicit folded ==")

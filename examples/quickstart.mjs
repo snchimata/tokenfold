@@ -19,6 +19,10 @@ const data = await prepare(source, { mode: 'observe' });
 assert.equal(data.output, source);
 console.log('== generic JSON preview ==', String(data));
 
+const compact = await prepare(source);
+assert.deepEqual(JSON.parse(compact.output), JSON.parse(source));
+console.log('== default JSON ==', String(compact));
+
 const folded = await prepare(source, { representation: 'folded' });
 assert.deepEqual(JSON.parse(await restore(folded.output)), JSON.parse(source));
 console.log('== explicit folded ==', String(folded));

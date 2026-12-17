@@ -9,9 +9,7 @@ PowerShell:
     python examples/lossy_pruning.py
 
 This drives the `tokenfold` binary via subprocess so it runs against any install,
-standard library only, no extra dependencies. The same knobs are available
-in-process from the Python binding (`compress(..., pruning=PruningPolicy(...))`)
-and from the TypeScript package (`compress(input, { pruning: {...} })`).
+standard library only, no extra dependencies.
 
 Everything runs against a throwaway retrieval store in a temp directory, so it
 never touches the one your real runs use, and cleans up after itself.
@@ -152,8 +150,7 @@ def main(work: Path) -> None:
     print("\n== 8. maximum-compression showcase (>=96%) ==")
     showcase = HERE / "max_showcase.json"
     assert showcase.is_file(), (
-        "examples/max_showcase.json is missing; regenerate with "
-        "python tmp/build_showcase.py"
+        "Restore examples/max_showcase.json from the same Tokenfold checkout."
     )
     showcase_out = work / "max-showcase.compact.json"
     r = run(
