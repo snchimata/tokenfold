@@ -65,7 +65,7 @@ fn private_key_matches(text: &str) -> impl Iterator<Item = regex::Match<'_>> {
 fn aws_key_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"AKIA[0-9A-Z]{16}").expect("aws_key_pattern regex is a fixed valid literal")
+        Regex::new(r"(?:AKIA|ASIA)[0-9A-Z]{16}").expect("aws_key_pattern regex is a fixed valid literal")
     })
 }
 
@@ -420,6 +420,20 @@ mod tests {
         assert!(!output.contains(key));
         assert!(output.contains("[REDACTED:aws_key]"));
         assert!(outcome.redacted_count > 0);
+    }
+
+    #[test]
+    fn temporary_aws_access_key_is_redacted() {
+        // ASIA is AWS's prefix for temporary (STS) access key IDs, AKIA for
+        // long-term ones; both are the same secret shape to this scanner.
+        let key = "ASIAIOSFODNN7EXAMPLE";
+        let input = format!("AWS_ACCESS_KEY_ID={key}");
+        assert!(contains_secret(input.as_bytes()));
+        let outcome = redact(input.as_bytes());
+        let output = String::from_utf8(outcome.bytes).unwrap();
+
+        assert_eq!(output, "AWS_ACCESS_KEY_ID=[REDACTED:aws_key]");
+        assert_eq!(outcome.redacted_count, 1);
     }
 
     #[test]
