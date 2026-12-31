@@ -9,6 +9,25 @@ import contextdoctor as cd
 from test_contextdoctor import digest, encode, manifest
 
 
+class ScheduleTests(unittest.TestCase):
+    def test_balanced_blocks_and_replay(self):
+        ids = [f"case-{i}" for i in range(40)]
+        rows = accuracy.balanced_schedule(ids, 71, 2)
+        self.assertEqual(rows, accuracy.balanced_schedule(ids[::-1], 71, 2))
+        self.assertNotEqual(rows, accuracy.balanced_schedule(ids, 72, 2))
+        self.assertCountEqual(ids, [row["task_id"] for row in rows])
+        for worker in range(2):
+            for block in range(2):
+                orders = [r["order"] for r in rows if (r["worker"], r["block"]) == (worker, block)]
+                self.assertCountEqual(orders, [["baseline", "candidate"], ["candidate", "baseline"]] * 5)
+
+    def test_bad_blocks(self):
+        for tasks, workers, size in [(["a", "a"], 1, 2), (["a", "b"], 2, 2),
+                                     (["a"], 1, 1), ([], 1, 2), (["a", "b"], 0, 2)]:
+            with self.assertRaises(ValueError):
+                accuracy.balanced_schedule(tasks, 71, workers, size)
+
+
 class AccuracyTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -90,6 +109,10 @@ class AccuracyTests(unittest.TestCase):
         self.m["tasks"][0]["snapshot_hash"] = self.m["tasks"][1]["snapshot_hash"]
         with self.assertRaisesRegex(ValueError, "distinct snapshot"):
             self.evaluate()
+
+    def test_two_point_margin_with_no_discordant_pairs(self):
+        self.assertLess(accuracy.delta_interval(0, 0, 246)[0], -0.02)
+        self.assertGreaterEqual(accuracy.delta_interval(0, 0, 247)[0], -0.02)
 
     def test_sparse_discordance_remains_uncertain(self):
         lower, upper = accuracy.delta_interval(0, 0, 100)

@@ -3,6 +3,17 @@
 
 ## [Unreleased]
 
+## [0.7.1]
+
+See the [release notes](docs/releases/0.7.1.md) for the scope of the validation.
+
+- Balance original-first and compressed-first trials within each worker's
+  time blocks in the accuracy evaluation.
+- Add an opt-in `--require-isolation` check to the cache-share scorecard.
+  Existing v1 reports still work without the flag.
+- Defer full per-compressor accuracy validation (O47) and live provider
+  cache parity beyond 0.7.1. Neither is claimed by this patch.
+
 ## [0.7.0]
 
 See the [release notes](docs/releases/0.7.0.md) for upgrade steps and validation limits.

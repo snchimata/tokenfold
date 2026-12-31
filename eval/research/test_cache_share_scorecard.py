@@ -33,7 +33,60 @@ def fixture():
                            for p in ("anthropic", "openai")})
 
 
+def isolated_fixture():
+    data = fixture()
+    data["schema"] = "tokenfold.cache-share.v2"
+    for pairs in data["providers"].values():
+        for pair in pairs:
+            for arm in pair.values():
+                for turn in arm["turns"]:
+                    turn["namespace_sha256"] = digest("namespace:" + arm["session_sha256"])
+    return data
+
+
 class CacheShare(unittest.TestCase):
+    def test_namespace_evidence(self):
+        with self.assertRaises(ValueError):
+            cache.score(fixture(), require_isolation=True)
+        data = isolated_fixture()
+        cache.score(data, require_isolation=True)
+        turns = data["providers"]["openai"][0]["proxy"]["turns"]
+        for bad in (digest(""), "invalid", digest("different")):
+            turns[1]["namespace_sha256"] = bad
+            with self.assertRaises(ValueError):
+                cache.score(data)
+        del turns[1]["namespace_sha256"]
+        with self.assertRaises(ValueError):
+            cache.score(data)
+
+    def test_namespace_reuse_across_arms_pairs_and_providers(self):
+        for provider, index, arm in (("anthropic", 0, "proxy"), ("anthropic", 4, "direct"),
+                                     ("openai", 1, "proxy")):
+            data = isolated_fixture()
+            providers = data["providers"]
+            namespace = providers["anthropic"][0]["direct"]["turns"][0]["namespace_sha256"]
+            for turn in providers[provider][index][arm]["turns"]:
+                turn["namespace_sha256"] = namespace
+            with self.assertRaisesRegex(ValueError, "reused namespace"):
+                cache.score(data)
+
+    def test_isolation_cli_rejects_legacy_and_session_substitution(self):
+        with tempfile.TemporaryDirectory() as root, redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            path = Path(root) / "usage.json"
+            args = ["--require-isolation", str(path)]
+            path.write_text(json.dumps(fixture()))
+            with self.assertRaises(SystemExit) as error:
+                cache.main(args)
+            self.assertEqual(error.exception.code, 2)
+            data = isolated_fixture()
+            path.write_text(json.dumps(data))
+            self.assertEqual(cache.main(args), 0)
+            arm = data["providers"]["anthropic"][0]["direct"]
+            for turn in arm["turns"]:
+                turn["namespace_sha256"] = arm["session_sha256"]
+            with self.assertRaisesRegex(ValueError, "session ID"):
+                cache.score(data)
+
     def test_exact_boundary_and_provider_accounting(self):
         for result in cache.score(fixture())["providers"].values():
             self.assertEqual(result["direct"], {"cache_read_tokens": 500, "input_tokens": 1000})
@@ -83,6 +136,13 @@ class CacheShare(unittest.TestCase):
         self.assertEqual(result["status"], "inconclusive")
         cold["cache_read_tokens"] -= 1
         self.assertEqual(cache.score(data)["providers"]["openai"]["status"], "fail")
+
+    def test_direct_and_proxy_cannot_share_a_session(self):
+        data = fixture()
+        pair = data["providers"]["openai"][0]
+        pair["proxy"]["session_sha256"] = pair["direct"]["session_sha256"]
+        with self.assertRaisesRegex(ValueError, "reused session"):
+            cache.score(data)
 
     def test_distinct_sessions_cannot_replay_one_workload_five_times(self):
         data = fixture()

@@ -9,6 +9,24 @@ import contextdoctor as cd
 from contextdoctor import require
 
 
+def balanced_schedule(task_ids, seed, workers, block_size=10):
+    """One paired trial per task, balanced within each worker and time block."""
+    require(type(workers) is int and workers > 0 and type(block_size) is int
+            and block_size > 0 and block_size % 2 == 0, "invalid worker or block size")
+    require(task_ids and len(set(task_ids)) == len(task_ids)
+            and len(task_ids) % (workers * block_size) == 0, "duplicate tasks or incomplete block")
+    tasks = sorted(task_ids, key=lambda task: cd.canonical_digest([seed, "task", task]))
+    schedule = []
+    for start in range(0, len(tasks), block_size):
+        block, worker = divmod(start // block_size, workers)
+        batch = tasks[start:start + block_size]
+        first = set(sorted(batch, key=lambda task: cd.canonical_digest([seed, "arm", task]))[:block_size // 2])
+        for task in batch:
+            order = ["baseline", "candidate"] if task in first else ["candidate", "baseline"]
+            schedule.append(dict(worker=worker, block=block, task_id=task, order=order))
+    return schedule
+
+
 def delta_interval(gains, losses, n):
     # Bonferroni difference of two 97.5% Wilson score intervals, not a bootstrap
     # that would report zero uncertainty when there were no discordant pairs.

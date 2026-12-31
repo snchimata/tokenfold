@@ -30,7 +30,7 @@ def pin(value, digits=64):
     return value
 
 
-def session(provider, arm, seen):
+def session(provider, arm, seen, namespaces):
     fields(arm, ("source", "session_sha256", "agent", "agent_version", "model", "turns"))
     require(arm["source"] == "live_provider", "provider observations required")
     key = pin(arm["session_sha256"])
@@ -44,12 +44,22 @@ def session(provider, arm, seen):
     counters = {"prompt_tokens", "cache_read_tokens"}
     if provider == "anthropic":
         counters.add("cache_write_tokens")
+    turn_fields = counters | {"input_sha256", "prefix_sha256", "response_ok"}
+    if namespaces is not None:
+        turn_fields.add("namespace_sha256")
     inputs = []
     reads = total = warm_reads = 0
     for turn in turns:
-        fields(turn, counters | {"input_sha256", "prefix_sha256", "response_ok"})
+        fields(turn, turn_fields)
         require(turn["response_ok"] is True, "unsuccessful turn")
         require(pin(turn["prefix_sha256"]) == turns[0]["prefix_sha256"], "prefix changed")
+        if namespaces is not None:
+            namespace = pin(turn["namespace_sha256"])
+            require(namespace != key, "session ID is not namespace evidence")
+            require(namespace == turns[0]["namespace_sha256"], "namespace changed")
+            if not inputs:
+                require(namespace not in namespaces, "reused namespace")
+                namespaces.add(namespace)
         inputs.append(pin(turn["input_sha256"]))
         # Enforce the same per-counter ceiling as tokenfold-proxy/src/usage.rs.
         require(all(type(turn[k]) is int and 0 <= turn[k] <= 1_000_000_000 for k in counters),
@@ -67,7 +77,7 @@ def session(provider, arm, seen):
     return identity, tuple(inputs), {"cache_read_tokens": reads, "input_tokens": total}, warm_reads
 
 
-def score_provider(provider, pairs, seen):
+def score_provider(provider, pairs, seen, namespaces):
     require(isinstance(pairs, list) and len(pairs) == 5, "expected exactly five pairs per provider")
     cases = set()
     identity = None
@@ -76,8 +86,8 @@ def score_provider(provider, pairs, seen):
     paired_warm = False
     for pair in pairs:
         fields(pair, ARMS)
-        agent, inputs, direct, warm = session(provider, pair["direct"], seen)
-        other, paired, proxy, proxy_warm = session(provider, pair["proxy"], seen)
+        agent, inputs, direct, warm = session(provider, pair["direct"], seen, namespaces)
+        other, paired, proxy, proxy_warm = session(provider, pair["proxy"], seen, namespaces)
         if identity is None:
             identity = agent
         require(identity == agent == other, "agent, version or model mismatch")
@@ -98,13 +108,16 @@ def score_provider(provider, pairs, seen):
             "delta_pp": float(delta), "baseline_warm_reads": baseline_warm_reads, "status": status}
 
 
-def score(report):
+def score(report, *, require_isolation=False):
     fields(report, ("schema", "revision", "proxy_sha256", "providers"))
-    require(report["schema"] == "tokenfold.cache-share.v1", "unsupported schema")
+    isolated = report["schema"] == "tokenfold.cache-share.v2"
+    require(isolated or (not require_isolation and report["schema"] == "tokenfold.cache-share.v1"),
+            "unsupported schema or missing namespace evidence")
+    namespaces = set() if isolated else None
     fields(report["providers"], PROVIDERS)
     seen = set()
     return {"revision": pin(report["revision"], 40), "proxy_sha256": pin(report["proxy_sha256"]),
-            "providers": {p: score_provider(p, report["providers"][p], seen) for p in PROVIDERS}}
+            "providers": {p: score_provider(p, report["providers"][p], seen, namespaces) for p in PROVIDERS}}
 
 
 def unique(pairs):
@@ -116,12 +129,13 @@ def unique(pairs):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
+    parser.add_argument("--require-isolation", action="store_true", help="require v2 namespace evidence")
     args = parser.parse_args(argv)
     try:
         with args.report.open("rb") as stream:
             body = stream.read(MAX_BYTES + 1)
         require(len(body) <= MAX_BYTES, "oversized report")
-        result = score(json.loads(body, object_pairs_hook=unique))
+        result = score(json.loads(body, object_pairs_hook=unique), require_isolation=args.require_isolation)
     except (OSError, ValueError, RecursionError):
         parser.error("invalid paired provider report")
     print(json.dumps({"report_sha256": hashlib.sha256(body).hexdigest(), **result}, indent=2))

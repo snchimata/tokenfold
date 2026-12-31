@@ -1,6 +1,6 @@
 # Tokenfold documentation
 
-[Quick start](../README.md#quick-start) · [Runnable examples](../examples/README.md) · [Release notes](releases/0.7.0.md)
+[Quick start](../README.md#quick-start) · [Runnable examples](../examples/README.md) · [Release notes](releases/0.7.1.md)
 
 ## Choose your integration
 
