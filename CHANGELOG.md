@@ -7,6 +7,8 @@
 
 See the [release notes](docs/releases/0.7.1.md) for the scope of the validation.
 
+- Require `tiny_http` 0.12.2 or later in the 0.12 series for the proxy
+  and CLI tests (RUSTSEC-2026-0729 and RUSTSEC-2026-0730).
 - Balance original-first and compressed-first trials within each worker's
   time blocks in the accuracy evaluation.
 - Add an opt-in `--require-isolation` check to the cache-share scorecard.
