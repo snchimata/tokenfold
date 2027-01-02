@@ -65,7 +65,8 @@ fn private_key_matches(text: &str) -> impl Iterator<Item = regex::Match<'_>> {
 fn aws_key_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:AKIA|ASIA)[0-9A-Z]{16}").expect("aws_key_pattern regex is a fixed valid literal")
+        Regex::new(r"(?:AKIA|ASIA)[0-9A-Z]{16}")
+            .expect("aws_key_pattern regex is a fixed valid literal")
     })
 }
 
