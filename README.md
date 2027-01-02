@@ -1,7 +1,7 @@
 <h1 align="center"><img src="docs/assets/tokenfold-hero.svg" width="100%" alt="Tokenfold - More room to code. Less context wasted." /></h1>
 
 <p align="center">
-  <a href="docs/releases/0.7.0.md"><img alt="0.7.0 release notes" src="https://img.shields.io/badge/0.7.0-release_notes-13796e"></a>
+  <a href="docs/releases/0.7.1.md"><img alt="0.7.1 release notes" src="https://img.shields.io/badge/0.7.1-release_notes-13796e"></a>
   <a href="https://github.com/snchimata/tokenfold/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/snchimata/tokenfold/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="LICENSE"><img alt="Apache 2.0" src="https://img.shields.io/badge/license-Apache_2.0-314761"></a>
   <a href="docs/platform-support.md"><img alt="Linux, macOS and Windows" src="https://img.shields.io/badge/Linux_%7C_macOS_%7C_Windows-314761"></a>
@@ -106,6 +106,22 @@ captures. We counted whole requests with `o200k_base`, excluding Headroom's
 added retrieval tool and cache marker on Claude.
 
 [Raw and matched counts](docs/benchmarks/0.7-comparison.md) &middot; [Headroom and TOON history](docs/benchmarks/history.md#competitive-comparison)
+
+### Does a shorter prompt preserve accuracy?
+
+In a separate [BoolQ pilot](eval/phase2.md), Tokenfold minified JSON for
+250 yes/no questions. We compared the original and minified inputs on the
+same model, not against Headroom.
+
+| Input | Correct answers | Prompt tokens | Completion tokens | Total tokens |
+|---|---:|---:|---:|---:|
+| Original JSON | 230/250 (92.0%) | 46,797 | 173,897 | 220,694 |
+| Tokenfold `json_minify` | 231/250 (92.4%) | 44,793 | 176,975 | 221,768 |
+
+**Prompt tokens fell 4.28%, but total tokens rose 0.49%.** Longer completions
+outweighed the prompt savings. The accuracy difference was +0.4 percentage
+points (95% interval: -4.13 to +4.92). The pilot could not rule out a drop
+of more than two points.
 
 <a id="select-v3"></a>
 
@@ -318,8 +334,8 @@ whole requests, not just tool results.
   stores omissions locally until expiry. Redacted secrets cannot be restored.
 - **Measurement.** Exact decode proves data recovery, not unchanged downstream task accuracy.
   Local token savings do not establish provider billing or cache savings.
-  Per-compressor accuracy confidence and isolated live cache comparisons are
-  tracked in the [release notes](docs/releases/0.7.0.md).
+  Full per-compressor accuracy validation and isolated live cache comparisons
+  are [deferred beyond 0.7.1](docs/releases/0.7.1.md#release-decision).
 
 See [security and offline use](docs/security-model.md), [platform support](docs/platform-support.md),
 [limitations](docs/limitations.md), and [troubleshooting](docs/troubleshooting.md).

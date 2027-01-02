@@ -170,6 +170,9 @@ legacy pairing looks favorable. Original benchmark artifacts are never rewritten
 
 ### Public-set accuracy diagnostic
 
+See the [0.7.1 offline coverage matrix and rehearsal](phase1.md) before planning a run.
+For a worked example, see the [BoolQ pilot and follow-up design](phase2.md).
+
 Run separately for **each** default compressor, dataset and model. Freeze the
 task sample, policy hashes, verifier, model pins and one trial per task before
 inference. Use distinct task snapshots. Keep no-ops in the denominator.

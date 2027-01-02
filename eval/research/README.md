@@ -221,7 +221,15 @@ is not proof of a live run. Independently verify the source receipts, named
 agent versions, candidate hashes, and unmodified provider counters. Do not
 mix in loopback, estimated or synthetic usage. The test fixture is synthetic.
 
-Use exactly these fields (see `fixture()` in the test for a complete example):
+For the 0.7.1 isolation check, run with **`--require-isolation`**. This
+rejects v1 reports. Use `tokenfold.cache-share.v2` and add `namespace_sha256`
+to every turn (see `isolated_fixture()`). Hash the actual stable namespace
+bytes used upstream, not a session ID or a locally assigned label. The
+digest must be constant within a session and unique across all 20 sessions.
+If the effective namespace cannot be observed, leave the gate inconclusive.
+Distinct digests cannot prove that the provider honored the namespaces.
+
+Legacy v1 fields (see `fixture()` in the test for a complete example):
 
 - Root: `schema` = `tokenfold.cache-share.v1`, `revision` (40 lowercase hex),
   `proxy_sha256` and `providers`. All SHA-256 fields are 64 lowercase hex.

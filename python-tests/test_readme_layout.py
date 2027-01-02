@@ -73,6 +73,7 @@ class ReadmeLayout(unittest.TestCase):
 
     def test_local_links_resolve(self):
         for name in ('docs/README.md', 'examples/README.md', 'docs/releases/0.7.0.md',
+                     'docs/releases/0.7.1.md', 'eval/phase1.md', 'eval/phase2.md',
                      'docs/examples/terminal.md', 'docs/examples/agent-output.md', 'docs/benchmarks/0.7-comparison.md',
                      'docs/launch/0.7.0.md', 'docs/agent-handbook.md', 'docs/benchmarks/select-v3.md'):
             self.check_links(ROOT / name, (ROOT / name).read_text(encoding='utf-8'))
