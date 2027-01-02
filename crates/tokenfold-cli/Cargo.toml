@@ -45,5 +45,5 @@ windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_Fil
 
 [dev-dependencies]
 serde_json = { workspace = true }
-tiny_http = "0.12"
+tiny_http = "0.12.2"
 ureq = { version = "3", default-features = false }

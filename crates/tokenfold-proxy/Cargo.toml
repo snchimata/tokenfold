@@ -28,7 +28,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }
 subtle = "2.6"
 # Existing application-level headers and response readers are independent of the inbound server.
-tiny_http = "0.12"
+tiny_http = "0.12.2"
 tokio = { version = "1", features = ["io-util", "net", "rt", "macros", "sync", "time"] }
 # 3.5.1 fixes implicit HTTP/1.0 close; stay on the ring-backed rustls line.
 ureq = { version = "~3.5.2", default-features = false, features = ["rustls"] }
